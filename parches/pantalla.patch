@@ -1,0 +1,2831 @@
+diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
+index c0d385d..33c8482 100644
+--- a/src/armv4t/runtime_arm.cpp
++++ b/src/armv4t/runtime_arm.cpp
+@@ -1481,6 +1481,25 @@ void runtime_select_multiboot_client(const MultibootClient& client) {
+     for (auto& cached : g_native_ram_cache) cached = {};
+ }
+ 
++extern "C" void (*g_runtime_soft_reset_hook)(uint32_t entry) = nullptr;
++
++extern "C" void runtime_select_cartridge_program(void) {
++    auto& active = active_multiboot_client();
++    if (!active) return;
++    active.reset();
++    const auto& ram = g_original_ram_program;
++    const auto& storage = native_ram_guard_storage();
++    g_selected_native_program = nullptr;
++    g_native_ram_templates = storage.bound.empty() ? ram.ram_templates : storage.bound.data();
++    g_native_ram_template_count = ram.ram_template_count;
++    g_native_ram_entries = ram.ram_entries;
++    g_native_ram_entry_count = ram.ram_entry_count;
++    g_native_ram_has_cart_templates = false;
++    for (uint32_t i=0;ram.ram_templates && i<ram.ram_template_count;++i)
++        g_native_ram_has_cart_templates |= ram.ram_templates[i].cart_fn != nullptr;
++    for (auto& cached : g_native_ram_cache) cached = {};
++}
++
+ extern "C" int runtime_bind_multiboot_image(const uint8_t* image, uint32_t size,
+                                             const char* verified_sha1) try {
+     const auto* program = g_selected_native_program;
+diff --git a/src/armv4t/runtime_arm.h b/src/armv4t/runtime_arm.h
+index 632fea4..560f844 100644
+--- a/src/armv4t/runtime_arm.h
++++ b/src/armv4t/runtime_arm.h
+@@ -278,6 +278,10 @@ void runtime_register_native_ram_templates(
+ // and miss to the counted per-function fallback; failure never grants trust.
+ // Native program selection/reset releases the prior spans and bindings.
+ // Embedded, verified multiboot image. Also guards fixed EWRAM entries.
++extern void (*g_runtime_soft_reset_hook)(uint32_t entry);
++// Undo a multiboot client selection: back to the cartridge program and the
++// guards that were bound for it at startup.
++void runtime_select_cartridge_program(void);
+ int runtime_bind_multiboot_image(const uint8_t* image, uint32_t size,
+                                   const char* verified_sha1);
+ int runtime_bind_native_ram_image(const uint8_t* image, uint32_t size,
+diff --git a/src/gba/gba_native_draw_frame.h b/src/gba/gba_native_draw_frame.h
+index 680c0f7..5945cae 100644
+--- a/src/gba/gba_native_draw_frame.h
++++ b/src/gba/gba_native_draw_frame.h
+@@ -3,6 +3,7 @@
+ #include <memory>
+ #include <stdexcept>
+ 
++extern "C" int g_ws_forced_blank_level;
+ namespace gba {
+ 
+ // Owned rendering input, never guest/snapshot state. Capture may evaluate
+@@ -81,7 +82,11 @@ public:
+         std::int64_t x = 0, v = 0, pa = 0, pc = 0;
+         std::int64_t dx = 0, dv = 0, dpa = 0, dpc = 0;
+     };
++    // Unrounded screen-to-texel transform of an OBJ or affine BG.
++    static constexpr std::size_t kMaxExact = 80;
++    struct ExactPlacement { std::uint8_t index = 0; float m[6]{}; };
+     struct RowPolicy {
++        std::shared_ptr<const std::vector<ExactPlacement>> exact;
+         unsigned native_left = 0;
+         bool authoritative_windows = false;
+         bool has_tilemap_provider = false, authored_margin_layers = false;
+@@ -161,7 +166,8 @@ public:
+         }
+         GbaNativeDrawFrame::Line line;
+         line.native_y = native_y;
+-        line.dispcnt = dispcnt;
++        // A host-darkened forced blank becomes a row whose layers are all off.
++        line.dispcnt = (dispcnt & 0x80) && !g_ws_forced_blank_level ? std::uint16_t(0) : dispcnt;
+         std::copy_n(io.begin(), line.io.size(), line.io.begin());
+         std::copy(oam.begin(), oam.end(), line.oam.begin());
+         std::copy(palette.begin(), palette.end(), line.palette.begin());
+diff --git a/src/gba/gba_ppu.cpp b/src/gba/gba_ppu.cpp
+index e3c1fa9..21d0589 100644
+--- a/src/gba/gba_ppu.cpp
++++ b/src/gba/gba_ppu.cpp
+@@ -57,9 +57,12 @@ extern "C" int g_ws_native_view_left = -1;
+ // world â€” used for non-overworld screens (menus, battles, transitions) so they
+ // are letterboxed rather than garbled. Set per-frame by the runtime policy.
+ extern "C" int g_ws_pillarbox = 0;
++extern "C" int g_ws_forced_blank_level = 0xFF;
+ extern "C" int g_ws_pillarbox_left = 0;
+ extern "C" int g_ws_pillarbox_right = 0;
+ extern "C" int (*g_ws_obj_x_provider)(int, int*) = nullptr;
++extern "C" bool (*g_ws_exact_affine_provider)(int, const std::uint8_t*,
++                                               const std::uint8_t*, float*) = nullptr;
+ extern "C" int (*g_ws_obj_attr_x_provider)(int, std::uint16_t,
+                                             std::uint16_t, std::uint16_t,
+                                             int*) = nullptr;
+@@ -764,7 +767,7 @@ void render_scanline_impl(uint8_t* rgb,
+ 
+     uint8_t* row = rgb + y * kScreenWidth * 3;
+     if (dispcnt & 0x0080u) {
+-        std::memset(row, 0xFF, kScreenWidth * 3);
++        std::memset(row, g_ws_forced_blank_level, kScreenWidth * 3);
+         return;
+     }
+ 
+@@ -1676,7 +1679,7 @@ void render_scanline_wide_impl(uint8_t* rgb, int y, uint16_t dispcnt,
+     if (!native_row && (!g_ws_authored_margin_layers || !g_ws_tilemap_provider || g_ws_pillarbox)) {
+         std::memset(row, 0, out_w * 3); return;
+     }
+-    if (dispcnt & 0x0080u) { std::memset(row, 0xFF, out_w * 3); return; }
++    if (dispcnt & 0x0080u) { std::memset(row, g_ws_forced_blank_level, out_w * 3); return; }
+ 
+     struct PixelCandidate {
+ #if !defined(GBARECOMP_SCANLINE_HLE)
+@@ -2979,6 +2982,19 @@ GbaNativeDrawFrame::RowPolicy capture_native_policy(
+             if(scale) object.scale_q8=uint16_t(scale);
+         }
+     }
++    if(g_ws_exact_affine_provider && geometry.scale>1 && !foreign && (dispcnt&7)>=1 && (dispcnt&7)<=2) {
++        if(previous && previous->dispcnt==dispcnt && !std::memcmp(previous->oam.data(),oam,1024) &&
++            !std::memcmp(previous->io.data()+0x20,io+0x20,0x20))row.exact=previous->policy.exact;
++        else {
++            std::vector<Frame::ExactPlacement> found;Frame::ExactPlacement place;
++            for(int index=0;index<132 && found.size()<Frame::kMaxExact;index=index==127?130:index+1) {
++                if(index<128 && (oam[index*8+1]&3)==2)continue;  // hidden
++                place.index=uint8_t(index);
++                if(g_ws_exact_affine_provider(index,io,oam,place.m))found.push_back(place);
++            }
++            if(!found.empty())row.exact=std::make_shared<const std::vector<Frame::ExactPlacement>>(std::move(found));
++        }
++    }
+     if(wide && (dispcnt&0x1000) && g_ws_obj_margin_provider && !row.pillarbox) {
+         int left=0,count=0;const auto* pixels=g_ws_obj_margin_provider(y,&left,&count);
+         if(pixels && count>0 && count<=int(GbaPpu::kMaxRenderWidth)) {
+@@ -3091,7 +3107,7 @@ void GbaPpu::render(uint8_t* rgb,
+ 
+     // Forced blank (DISPCNT bit 7): output all-white per hardware.
+     if (dispcnt & 0x0080u) {
+-        std::memset(rgb, 0xFF, kFramebufferBytes);
++        std::memset(rgb, g_ws_forced_blank_level, kFramebufferBytes);
+         return;
+     }
+ 
+diff --git a/src/gba/gba_ppu.h b/src/gba/gba_ppu.h
+index e13c07b..8278dfd 100644
+--- a/src/gba/gba_ppu.h
++++ b/src/gba/gba_ppu.h
+@@ -386,8 +386,16 @@ extern "C" int g_ws_authored_margin_layers;
+ // The native renderer ignores it; it is never serialized as guest state.
+ extern "C" int g_ws_native_view_left;
+ extern "C" int g_ws_pillarbox;  // Step C policy: black margins on non-field screens
++extern "C" int g_ws_forced_blank_level;  // Forced-blank shade: 0xFF as on hardware; 0 fades restarts through black
+ extern "C" int g_ws_pillarbox_left;
+ extern "C" int g_ws_pillarbox_right;
++// Exact placement of an OBJ (index 0-127) or affine BG (130, 131) for titles
++// that project their own 3D scenery and know it before hardware rounding.
++// The transform replaces the OBJ position, affine group and flips.
++// Writes texel = (m0*x + m1*y + m4, m2*x + m3*y + m5) for native-relative
++// screen x, y. Only the native GPU renderer samples it.
++extern "C" bool (*g_ws_exact_affine_provider)(int index, const std::uint8_t* io,
++                                               const std::uint8_t* oam, float* m);
+ // Optional per-game interpretation of the 9-bit OBJ X field in expanded-view
+ // rendering. Hardware-faithful signed decoding remains the default.
+ extern "C" int (*g_ws_obj_x_provider)(int raw_x, int* out_x);
+diff --git a/src/runtime/bios_hle.cpp b/src/runtime/bios_hle.cpp
+index e31088f..53052ed 100644
+--- a/src/runtime/bios_hle.cpp
++++ b/src/runtime/bios_hle.cpp
+@@ -320,6 +320,11 @@ void do_obj_affine_set() {
+ 
+ // ── decompression SWIs ──────────────────────────────────────────────────────
+ 
++// The retail BIOS refuses decompression sources inside its own region (address
++// bits 25-27 clear) and returns at once, leaving memory untouched. Games rely
++// on it by accident: a one-past-the-end table read must stay harmless.
++bool rejected_source(uint32_t source) { return (source & 0x0E000000u) == 0u; }
++
+ uint32_t do_unLz77(int width) {
+     uint32_t source = R(0), dest = R(1);
+     uint32_t cycles = 20;
+@@ -554,8 +559,8 @@ int dispatch_services(uint32_t swi) {
+     case SWI_BG_AFFINE_SET:    do_bg_affine_set(); cost = 10 + R(2) * 60; break;
+     case SWI_OBJ_AFFINE_SET:   do_obj_affine_set(); cost = 10 + R(2) * 40; break;
+     case SWI_BIT_UNPACK:       do_unBitPack(); break;
+-    case SWI_LZ77_UNCOMP_WRAM: cost = do_unLz77(1); break;
+-    case SWI_LZ77_UNCOMP_VRAM: cost = do_unLz77(2); break;
++    case SWI_LZ77_UNCOMP_WRAM: cost = rejected_source(R(0)) ? 20u : do_unLz77(1); break;
++    case SWI_LZ77_UNCOMP_VRAM: cost = rejected_source(R(0)) ? 20u : do_unLz77(2); break;
+     case SWI_HUFFMAN_UNCOMP:   do_unHuffman(); break;
+     case SWI_RL_UNCOMP_WRAM:   do_unRl(1); break;
+     case SWI_RL_UNCOMP_VRAM:   do_unRl(2); break;
+@@ -664,6 +669,9 @@ void do_soft_reset() {
+     g_bios_cart_started = 1;
+     gbarecomp::active_bus()->latch_bios_prefetch(0xdcu, false);
+     std::fprintf(stderr, "[GBA-PATH-AUDIT] phase=soft-reset service=native target=0x%08X\n", entry);
++    // The cartridge may have unpacked a separate program into EWRAM. Its
++    // host selects the matching compiled image before the first dispatch.
++    if (g_runtime_soft_reset_hook) g_runtime_soft_reset_hook(entry);
+ }
+ 
+ int dispatch_native(uint32_t swi) {
+@@ -767,6 +775,13 @@ void bios_hle_boot_skip(uint32_t cart_entry) {
+         bus->latch_bios_prefetch(0xdcu, false);
+ }
+ 
++void bios_hle_restart_cartridge() {
++    wr16(0x04000208u, 0);
++    setR(0, 0xffu);
++    do_register_ram_reset();
++    do_soft_reset();
++}
++
+ BiosHleMode bios_hle_mode() { return g_mode; }
+ 
+ const char* bios_hle_mode_name(BiosHleMode mode) {
+diff --git a/src/runtime/bios_hle.h b/src/runtime/bios_hle.h
+index ca57759..52b1cf7 100644
+--- a/src/runtime/bios_hle.h
++++ b/src/runtime/bios_hle.h
+@@ -40,6 +40,10 @@ enum class BiosHleMode {
+ void bios_hle_set_mode(BiosHleMode mode);
+ void bios_hle_set_interrupts_enabled(bool enabled);
+ 
++// Clear RAM and registers and restart the cartridge, as switching the console
++// off and on would. Call it from a function hook and return 1 from the hook.
++void bios_hle_restart_cartridge();
++
+ // Build selection GBARECOMP_BIOS_IMPLEMENTATION: true for the default HLE build,
+ // false for the named LLE selection (recompiled real BIOS for every service).
+ bool bios_hle_build_default();
+diff --git a/src/runtime/hd_gpu_renderer.cpp b/src/runtime/hd_gpu_renderer.cpp
+index e4897f1..76fc92f 100644
+--- a/src/runtime/hd_gpu_renderer.cpp
++++ b/src/runtime/hd_gpu_renderer.cpp
+@@ -1,5 +1,6 @@
+ #include "hd_gpu_renderer.h"
+ #include "color_lut.h"
++#include "screen_filter_shader.h"
+ #include <algorithm>
+ #include <array>
+ #include <climits>
+@@ -211,6 +212,7 @@ void main() {
+     X(void,UseProgram,(GLuint)) X(void,DeleteProgram,(GLuint)) \
+     X(GLint,GetUniformLocation,(GLuint,const GLchar*)) \
+     X(void,Uniform1i,(GLint,GLint)) X(void,Uniform2i,(GLint,GLint,GLint)) \
++    X(void,Uniform4fv,(GLint,GLsizei,const GLfloat*)) \
+     X(void,GenVertexArrays,(GLsizei,GLuint*)) X(void,DeleteVertexArrays,(GLsizei,const GLuint*)) \
+     X(void,BindVertexArray,(GLuint)) X(void,BindBuffer,(GLenum,GLuint)) \
+     X(void,DrawArrays,(GLenum,GLint,GLsizei))
+@@ -299,6 +301,8 @@ struct HdGpuRenderer::Impl {
+     unsigned width{},height{},max_texture{};
+     unsigned requested_w{},requested_h{};
+     GLuint program{},vao{},textures[7]{};
++    GLuint look_program{};
++    bool look_failed=false;
+ #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+     GLuint native_program{};
+     GLuint native_grading_program{};
+@@ -329,6 +333,7 @@ struct HdGpuRenderer::Impl {
+             gl.DeleteTextures(7,textures);
+             if(vao)gl.DeleteVertexArrays(1,&vao);
+             if(program)gl.DeleteProgram(program);
++            if(look_program)gl.DeleteProgram(look_program);
+ #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+             if(native_program)gl.DeleteProgram(native_program);
+             if(native_grading_program)gl.DeleteProgram(native_grading_program);
+@@ -612,7 +617,7 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                                          unsigned presentation_width, unsigned hud_background, unsigned hud_rows,
+                                          unsigned camera_mask, const gba::GbaNativeDrawFrame* previous,
+                                          const MarginScene* scene, unsigned previous_weight) {
+-    constexpr unsigned stride=0x60+2048, meta_width=139, policy_slots=7;
++    constexpr unsigned stride=0x60+2048, meta_width=139+1+32, policy_slots=7;
+     const unsigned scale=scale_override?scale_override:frame.scale();
+     // An embedded display can widen an unmodified native raster when it
+     // consumes the snapshot. This keeps resize events off the guest thread
+@@ -665,6 +670,8 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+     int world_x=0, world_y=0;
+     unsigned world_mask=0;
+     std::vector<bool> rows(view_height);
++    // One set of exact transforms per frame; rows with another keep the hardware path.
++    std::shared_ptr<const std::vector<gba::GbaNativeDrawFrame::ExactPlacement>> exact;
+     std::array<uint8_t,gba::GbaDrawMemory::kVramBytes> validation_memory{};
+     uint64_t sequence=0;
+     auto valid_width=[&](const auto& v){return v.empty() || v.size()==view_width;};
+@@ -835,6 +842,10 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                 }
+             }
+         }
++        if(p.exact && !exact)exact=p.exact;
++        const bool use_exact=p.exact && p.exact==exact;
++        if(use_exact)for(std::size_t i=0;i<exact->size();++i)
++            if((*exact)[i].index<128)meta((*exact)[i].index)[3]|=65536|GLint(i<<17);
+         if (world_mask && scene && scene->count && (line.dispcnt&0x1087)==0x1000) {
+             // Widen the display copy only. Preserve original OBJ priority,
+             // affine parameters and every sprite in the native viewport.
+@@ -883,6 +894,40 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                 }
+             }
+         }
++        // Every output pixel used to test all 128 objects. Name only those whose
++        // vertical extent can reach this row, mirroring object_pixel(). The list
++        // may hold extra objects, never miss one; the shader still decides.
++        unsigned row_objects=0;
++        for(unsigned index=0;index<128;++index) {
++            static constexpr uint8_t heights[3][4]={{8,16,32,64},{8,8,16,32},{16,32,32,64}};
++            const auto* o=raster+0x60+index*8;const auto* place=meta(index);
++            const int a0=o[0]|(o[1]<<8),flags=place[3];
++            const bool affine=(a0&256)!=0,doubled=(a0&512)!=0;
++            if((!affine && doubled) || ((a0>>10)&3)==3 || (a0>>14)==3)continue;
++            if((flags&1) && !(flags&2))continue;
++            if((line.native_y<0 || line.native_y>=160) && !(flags&4))continue;
++            const int height=heights[a0>>14][o[3]>>6];
++            int top=a0&255,object_scale=256;if(top>=160)top-=256;
++            if(flags&1){top=place[1];object_scale=place[2];}
++            const int64_t extent=affine?int64_t(height)*(doubled?2:1)
++                                       :std::max<int64_t>(1,(int64_t(height)*object_scale+128)/256);
++            const int slack=(flags&16)?18:0;  // interpolated motion
++            if(flags&65536) {
++                // The exact transform moves the OBJ: use the span of its own corners.
++                static constexpr uint8_t widths[3][4]={{8,16,32,64},{16,32,32,64},{8,8,16,32}};
++                const auto* m=(*exact)[std::size_t(flags>>17)].m;
++                const float det=m[0]*m[3]-m[1]*m[2];if(det==0.f)continue;
++                float low=0.f,high=0.f;
++                for(int corner=0;corner<4;++corner) {
++                    const float u=(corner&1?float(widths[a0>>14][o[3]>>6]):0.f)-m[4],v=(corner&2?float(height):0.f)-m[5];
++                    const float edge=(m[0]*v-m[2]*u)/det;
++                    low=corner?std::min(low,edge):edge;high=corner?std::max(high,edge):edge;
++                }
++                if(float(line.native_y+1)<low || float(line.native_y)>high)continue;
++            } else if(line.native_y+slack<top || line.native_y-slack>=top+extent)continue;
++            meta(140+row_objects/4)[row_objects%4]=GLint(index);++row_objects;
++        }
++        meta(139)[0]=GLint(row_objects);
+         meta(133)[2]=p.world_left;meta(133)[3]=p.world_right;
+         for(unsigned i=0;i<2;++i) {
+             const auto& a=p.affine[i];
+@@ -897,6 +942,8 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+             auto* affine=meta(129+i*2);auto* delta=meta(130+i*2);
+             for(unsigned j=0;j<4;++j){affine[j]=GLint(values[j]);delta[j]=GLint(values[4+j]);}
+             meta(133)[i]=int(a.high_resolution)|(int(a.filter)<<1)|(int(a.high_resolution_filter)<<2);
++            if(use_exact && a.high_resolution)for(std::size_t k=0;k<exact->size();++k)
++                if((*exact)[k].index==130+i)meta(133)[i]|=8|GLint(k<<4);
+         }
+     }
+     const unsigned policy_height=std::max(1u,(policy_lines+policy_slots-1)/policy_slots);
+@@ -959,6 +1006,11 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                 uniform("window_plane",4);uniform("grading",6);uniform("graded",0);uniform("scale",scale);
+                 uniform("previous_weight",previous ? int(previous_weight) : 0);
+                 uniform("view_width",view_width);uniform("window_pass",pass==0?1:0);
++                if(pass==1 && exact) {
++                    std::vector<GLfloat> values;
++                    for(const auto& e:*exact)values.insert(values.end(),{e.m[0],e.m[1],e.m[4],0.f,e.m[2],e.m[3],e.m[5],0.f});
++                    s.gl.Uniform4fv(s.gl.GetUniformLocation(s.native_program,"exact"),GLsizei(values.size()/4),values.data());
++                }
+                 s.gl.Viewport(0,0,pass==0?240:width,pass==0?view_height:height);s.gl.Enable(GL_SCISSOR_TEST);
+                 // Neighboring rows drawn from the same graphics memory go in one draw.
+                 const unsigned row_scale=pass==0?1:scale;
+@@ -1069,6 +1121,61 @@ bool HdGpuRenderer::readback(std::vector<uint8_t>& rgb,unsigned& width,unsigned&
+     if(good){width=s.width;height=s.height;}else rgb.clear();
+     return good;
+ }
++bool HdGpuRenderer::draw_look(SDL_Texture* picture,const ScreenLook& look,const float crop[4],
++                              int x,int y,int w,int h,int view_w,int view_h,int window_h) {
++    if(!impl_ || impl_->look_failed || !picture || w<=0 || h<=0)return false;
++    auto& s=*impl_;
++#if SDL_VERSION_ATLEAST(2,0,12)
++    SDL_ScaleMode mode=SDL_ScaleModeNearest;
++    SDL_GetTextureScaleMode(picture,&mode);
++    SDL_SetTextureScaleMode(picture,SDL_ScaleModeLinear);
++#endif
++    bool good=SDL_RenderFlush(s.renderer)==0 && SDL_GL_GetCurrentContext()==s.context;
++    if(good) {
++        State restore(s.gl);
++        if(!s.look_program) {
++            const auto vertex=s.shader(GL_VERTEX_SHADER,vertex_source);
++            const auto fragment=s.shader(GL_FRAGMENT_SHADER,screen_filter_source);
++            GLint linked=0;
++            if(vertex && fragment) {
++                s.look_program=s.gl.CreateProgram();
++                s.gl.AttachShader(s.look_program,vertex);s.gl.AttachShader(s.look_program,fragment);
++                s.gl.bind_fragment_output(s.look_program);
++                s.gl.LinkProgram(s.look_program);
++                s.gl.GetProgramiv(s.look_program,GL_LINK_STATUS,&linked);
++            }
++            if(vertex)s.gl.DeleteShader(vertex);
++            if(fragment)s.gl.DeleteShader(fragment);
++            if(!linked) {
++                std::fprintf(stderr,"hd_gpu: screen filters unavailable\n");
++                s.look_failed=true;good=false;
++            }
++        }
++        s.gl.ActiveTexture(GL_TEXTURE0);
++        const bool bound=good && SDL_GL_BindTexture(picture,nullptr,nullptr)==0;
++        if(bound) {
++            const auto set=[&](const char* name,float a,float b,float c,float d) {
++                const GLfloat v[4]={a,b,c,d};
++                s.gl.Uniform4fv(s.gl.GetUniformLocation(s.look_program,name),1,v);
++            };
++            const int bottom=window_h-y-h;
++            s.gl.UseProgram(s.look_program);s.gl.BindVertexArray(s.vao);
++            s.gl.Uniform1i(s.gl.GetUniformLocation(s.look_program,"picture"),0);
++            set("area",float(x),float(bottom),float(w),float(h));
++            set("crop",crop[0],crop[1],crop[2],crop[3]);
++            set("view",float(view_w),float(view_h),0,0);
++            set("look",look.crt?1.f:0.f,look.scanlines,look.lcd?1.f:0.f,0);
++            s.gl.Viewport(x,bottom,w,h);
++            s.gl.DrawArrays(GL_TRIANGLES,0,3);
++            good=s.gl.GetError()==GL_NO_ERROR;
++            s.gl.ActiveTexture(GL_TEXTURE0);SDL_GL_UnbindTexture(picture);
++        } else good=false;
++    }
++#if SDL_VERSION_ATLEAST(2,0,12)
++    SDL_SetTextureScaleMode(picture,mode);
++#endif
++    return good;
++}
+ unsigned HdGpuRenderer::width()const{return impl_?impl_->width:0;}
+ unsigned HdGpuRenderer::height()const{return impl_?impl_->height:0;}
+ void HdGpuRenderer::reset(bool context_lost){
+@@ -1103,6 +1210,7 @@ SDL_Texture* HdGpuRenderer::native_display(const runtime::ColorLut*){return null
+ bool HdGpuRenderer::readback_native(std::vector<uint8_t>&){return false;}
+ #endif
+ bool HdGpuRenderer::readback(std::vector<uint8_t>&,unsigned&,unsigned&){return false;}
++bool HdGpuRenderer::draw_look(SDL_Texture*,const ScreenLook&,const float*,int,int,int,int,int,int,int){return false;}
+ unsigned HdGpuRenderer::width()const{return 0;}unsigned HdGpuRenderer::height()const{return 0;}
+ void HdGpuRenderer::reset(bool){impl_.reset();}
+ HdGpuRenderer::NativeStats HdGpuRenderer::native_stats() const {return {};}
+diff --git a/src/runtime/hd_gpu_renderer.h b/src/runtime/hd_gpu_renderer.h
+index d7fe6e8..d16f8a2 100644
+--- a/src/runtime/hd_gpu_renderer.h
++++ b/src/runtime/hd_gpu_renderer.h
+@@ -43,6 +43,16 @@ public:
+     bool readback(std::vector<uint8_t>& rgb, unsigned& width, unsigned& height);
+     unsigned width() const;
+     unsigned height() const;
++    // Optional looks applied while a finished picture is copied to the window.
++    struct ScreenLook {
++        bool crt = false, lcd = false;
++        float scanlines = 0;                    // 0..1
++        bool any() const { return crt || lcd || scanlines > 0; }
++    };
++    // x, y, w, h: destination in window pixels from the top left. crop: part of
++    // the texture as x, y, w, h fractions. False = nothing was drawn.
++    bool draw_look(SDL_Texture* picture, const ScreenLook& look, const float crop[4],
++                   int x, int y, int w, int h, int view_w, int view_h, int window_h);
+     void reset(bool context_lost = false);
+     // Cumulative host-only presentation counters (zero without GL/native jobs).
+     struct NativeStats {
+diff --git a/src/runtime/hdr_output.cpp b/src/runtime/hdr_output.cpp
+new file mode 100644
+index 0000000..7edbe7f
+--- /dev/null
++++ b/src/runtime/hdr_output.cpp
+@@ -0,0 +1,376 @@
++#include "hdr_output.h"
++#if defined(_WIN32) && defined(GBARECOMP_HAVE_SDL2)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d11.h>
++#include <dcomp.h>
++#include <dxgi1_6.h>
++#include <SDL.h>
++#include <SDL_opengl.h>
++#include <SDL_syswm.h>
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace gbarecomp {
++namespace {
++struct Monitor {
++    HMONITOR handle = nullptr;
++    ULONGLONG checked = 0;
++    int state = 0;
++    float white = 200.0f;   // nits of the desktop's SDR white
++    float peak = 400.0f;    // brightest highlight of the panel, nits
++};
++
++HWND native_window(SDL_Window* window) {
++    SDL_SysWMinfo info;
++    SDL_VERSION(&info.version);
++    return SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_WINDOWS
++        ? info.info.win.window : nullptr;
++}
++
++// Newer Windows tells HDR apart from wide-gamut SDR; older headers lack it.
++struct ColorInfo2 {
++    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
++    UINT32 value;
++    UINT32 encoding;
++    UINT32 bits;
++    UINT32 mode;            // 0 SDR, 1 wide gamut, 2 HDR
++};
++
++void query(Monitor& m) {
++    m.state = 0;
++    MONITORINFOEXW info{};
++    info.cbSize = sizeof(info);
++    if (!GetMonitorInfoW(m.handle, &info)) return;
++    UINT32 paths = 0, modes = 0;
++    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS) return;
++    std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
++    std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
++    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr) != ERROR_SUCCESS)
++        return;
++    for (UINT32 i = 0; i < paths; ++i) {
++        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
++        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
++                         path[i].sourceInfo.adapterId, path[i].sourceInfo.id};
++        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
++            std::wcscmp(source.viewGdiDeviceName, info.szDevice) != 0) continue;
++        const LUID adapter = path[i].targetInfo.adapterId;
++        const UINT32 id = path[i].targetInfo.id;
++        int state = 0;
++        ColorInfo2 color2{};
++        color2.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15), sizeof(color2), adapter, id};
++        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
++        color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color), adapter, id};
++        if (DisplayConfigGetDeviceInfo(&color2.header) == ERROR_SUCCESS)
++            state = color2.mode == 2 ? 2 : (color2.value & 16u) ? 1 : 0;
++        else if (DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS)
++            state = color.advancedColorEnabled ? 2 : color.advancedColorSupported ? 1 : 0;
++        m.state = std::max(m.state, state);
++        DISPLAYCONFIG_SDR_WHITE_LEVEL level{};
++        level.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(level), adapter, id};
++        if (state == 2 && DisplayConfigGetDeviceInfo(&level.header) == ERROR_SUCCESS && level.SDRWhiteLevel)
++            m.white = float(level.SDRWhiteLevel) * 80.0f / 1000.0f;
++    }
++}
++
++const Monitor& monitor_of(SDL_Window* window) {
++    static Monitor current;
++    const HWND hwnd = native_window(window);
++    const HMONITOR handle = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
++    const ULONGLONG now = GetTickCount64();
++    if (handle != current.handle || now - current.checked > 1000) {
++        if (handle != current.handle) current = {};
++        current.handle = handle;
++        current.checked = now;
++        if (handle) query(current);
++    }
++    return current;
++}
++
++template <class T> void drop(T*& p) { if (p) p->Release(); p = nullptr; }
++
++#define HDR_GL(X) \
++    X(void,GetIntegerv,(GLenum,GLint*)) X(GLenum,GetError,()) \
++    X(GLboolean,IsEnabled,(GLenum)) X(void,Enable,(GLenum)) X(void,Disable,(GLenum)) \
++    X(void,Viewport,(GLint,GLint,GLsizei,GLsizei)) X(void,ActiveTexture,(GLenum)) \
++    X(void,GenTextures,(GLsizei,GLuint*)) X(void,DeleteTextures,(GLsizei,const GLuint*)) \
++    X(void,BindTexture,(GLenum,GLuint)) X(void,TexParameteri,(GLenum,GLenum,GLint)) \
++    X(void,CopyTexImage2D,(GLenum,GLint,GLenum,GLint,GLint,GLsizei,GLsizei,GLint)) \
++    X(void,CopyTexSubImage2D,(GLenum,GLint,GLint,GLint,GLint,GLint,GLsizei,GLsizei)) \
++    X(GLuint,CreateShader,(GLenum)) X(void,ShaderSource,(GLuint,GLsizei,const GLchar*const*,const GLint*)) \
++    X(void,CompileShader,(GLuint)) X(void,DeleteShader,(GLuint)) \
++    X(GLuint,CreateProgram,()) X(void,AttachShader,(GLuint,GLuint)) X(void,LinkProgram,(GLuint)) \
++    X(void,GetProgramiv,(GLuint,GLenum,GLint*)) X(void,GetProgramInfoLog,(GLuint,GLsizei,GLsizei*,GLchar*)) \
++    X(void,UseProgram,(GLuint)) X(void,DeleteProgram,(GLuint)) \
++    X(GLint,GetUniformLocation,(GLuint,const GLchar*)) X(void,Uniform1i,(GLint,GLint)) \
++    X(void,Uniform4fv,(GLint,GLsizei,const GLfloat*)) \
++    X(void,GenVertexArrays,(GLsizei,GLuint*)) X(void,DeleteVertexArrays,(GLsizei,const GLuint*)) \
++    X(void,BindVertexArray,(GLuint)) X(void,DrawArrays,(GLenum,GLint,GLsizei)) \
++    X(void,GenFramebuffers,(GLsizei,GLuint*)) X(void,DeleteFramebuffers,(GLsizei,const GLuint*)) \
++    X(void,BindFramebuffer,(GLenum,GLuint)) X(GLenum,CheckFramebufferStatus,(GLenum)) \
++    X(void,FramebufferTexture2D,(GLenum,GLenum,GLenum,GLuint,GLint))
++
++constexpr const char* kVertex = "#version 130\n"
++    "void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}\n";
++// Unit = 80 nits. Mid tones keep the desktop's brightness. Vivid light (fire,
++// energy, gold) rises most; plain white only a little, so menus do not dazzle.
++constexpr const char* kFragment = R"GLSL(#version 130
++uniform sampler2D picture;
++uniform vec4 light;     // white, peak/white, height, 0
++void main() {
++    ivec2 at=ivec2(int(gl_FragCoord.x),int(light.z)-1-int(gl_FragCoord.y));
++    vec3 c=texelFetch(picture,at,0).rgb;
++    c=mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),c));
++    float top=max(c.r,max(c.g,c.b)),low=min(c.r,min(c.g,c.b));
++    float vivid=top>0.0?(top-low)/top:0.0;
++    float gain=min(mix(1.25,2.3,smoothstep(0.15,0.85,vivid)),light.y);
++    c*=1.0+(gain-1.0)*smoothstep(0.35,1.0,top);
++    gl_FragColor=vec4(c*light.x,1.0);
++}
++)GLSL";
++} // namespace
++
++struct HdrOutput::Impl {
++#define X(ret,name,args) using name##Fn=ret(APIENTRY*)args; name##Fn name{};
++    HDR_GL(X)
++#undef X
++    HANDLE(WINAPI* DXOpen)(void*){};
++    BOOL(WINAPI* DXClose)(HANDLE){};
++    HANDLE(WINAPI* DXRegister)(HANDLE,void*,GLuint,GLenum,GLenum){};
++    BOOL(WINAPI* DXUnregister)(HANDLE,HANDLE){};
++    BOOL(WINAPI* DXLock)(HANDLE,GLint,HANDLE*){};
++    BOOL(WINAPI* DXUnlock)(HANDLE,GLint,HANDLE*){};
++    ID3D11Device* device{};
++    ID3D11DeviceContext* context{};
++    IDXGISwapChain3* chain{};
++    IDCompositionDevice* composition{};
++    IDCompositionTarget* target{};
++    IDCompositionVisual* visual{};
++    ID3D11Texture2D* shared{};
++    HANDLE interop{},object{};
++    HMONITOR peak_monitor{};
++    float peak = 400.0f;
++    GLuint program{},vao{},source{},shared_name{},framebuffer{};
++    int width = 0, height = 0;
++
++    ~Impl() {
++        release_size();
++        if (program) DeleteProgram(program);
++        if (vao) DeleteVertexArrays(1,&vao);
++        if (framebuffer) DeleteFramebuffers(1,&framebuffer);
++        if (interop) DXClose(interop);
++        if (target) { target->SetRoot(nullptr); composition->Commit(); }
++        drop(visual); drop(target); drop(composition); drop(chain); drop(context); drop(device);
++    }
++    void release_size() {
++        if (object) DXUnregister(interop,object);
++        object = nullptr;
++        if (source) DeleteTextures(1,&source);
++        if (shared_name) DeleteTextures(1,&shared_name);
++        source = shared_name = 0;
++        drop(shared);
++    }
++    static bool fail(const char* what, long code = 0) {
++        std::fprintf(stderr,"hdr: %s unavailable (0x%lx); using normal output\n",what,static_cast<unsigned long>(code));
++        return false;
++    }
++    bool open(HWND hwnd, int w, int h) {
++#define X(ret,name,args) name=reinterpret_cast<name##Fn>(SDL_GL_GetProcAddress("gl" #name)); if(!name)return fail("gl" #name);
++        HDR_GL(X)
++#undef X
++        const auto wgl = [](auto& f,const char* name) {
++            f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(SDL_GL_GetProcAddress(name)); return f != nullptr; };
++        if (!wgl(DXOpen,"wglDXOpenDeviceNV") || !wgl(DXClose,"wglDXCloseDeviceNV") ||
++            !wgl(DXRegister,"wglDXRegisterObjectNV") || !wgl(DXUnregister,"wglDXUnregisterObjectNV") ||
++            !wgl(DXLock,"wglDXLockObjectsNV") || !wgl(DXUnlock,"wglDXUnlockObjectsNV"))
++            return fail("OpenGL/Direct3D sharing");
++        HRESULT hr = D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++                                       nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);
++        if (FAILED(hr)) return fail("Direct3D 11",hr);
++        IDXGIDevice1* dxgi = nullptr; IDXGIAdapter* adapter = nullptr; IDXGIFactory2* factory = nullptr;
++        IDXGISwapChain1* first = nullptr;
++        hr = device->QueryInterface(IID_PPV_ARGS(&dxgi));
++        if (SUCCEEDED(hr)) hr = dxgi->GetAdapter(&adapter);
++        if (SUCCEEDED(hr)) hr = adapter->GetParent(IID_PPV_ARGS(&factory));
++        if (SUCCEEDED(hr)) {
++            dxgi->SetMaximumFrameLatency(1);
++            DXGI_SWAP_CHAIN_DESC1 d{};
++            d.Width = UINT(w); d.Height = UINT(h); d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++            d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 3;
++            d.Scaling = DXGI_SCALING_STRETCH; d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++            d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
++            hr = factory->CreateSwapChainForComposition(device,&d,nullptr,&first);
++        }
++        if (SUCCEEDED(hr)) hr = first->QueryInterface(IID_PPV_ARGS(&chain));
++        if (SUCCEEDED(hr)) hr = chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
++        if (SUCCEEDED(hr)) hr = DCompositionCreateDevice(dxgi,IID_PPV_ARGS(&composition));
++        if (SUCCEEDED(hr)) hr = composition->CreateTargetForHwnd(hwnd,TRUE,&target);
++        if (SUCCEEDED(hr)) hr = composition->CreateVisual(&visual);
++        if (SUCCEEDED(hr)) hr = visual->SetContent(chain);
++        if (SUCCEEDED(hr)) hr = target->SetRoot(visual);
++        drop(first); drop(factory); drop(adapter); drop(dxgi);
++        if (FAILED(hr)) return fail("HDR surface",hr);
++        interop = DXOpen(device);
++        if (!interop) return fail("shared device",long(GetLastError()));
++        GLuint shaders[2]{CreateShader(GL_VERTEX_SHADER),CreateShader(GL_FRAGMENT_SHADER)};
++        const char* text[2]{kVertex,kFragment};
++        program = CreateProgram();
++        for (int i = 0; i < 2; ++i) {
++            ShaderSource(shaders[i],1,&text[i],nullptr); CompileShader(shaders[i]); AttachShader(program,shaders[i]);
++        }
++        LinkProgram(program);
++        for (GLuint s : shaders) DeleteShader(s);
++        GLint linked = 0; GetProgramiv(program,GL_LINK_STATUS,&linked);
++        if (!linked) {
++            char log[1024]{}; GetProgramInfoLog(program,sizeof(log),nullptr,log);
++            std::fprintf(stderr,"hdr: %s\n",log);
++            return fail("HDR shader");
++        }
++        GenVertexArrays(1,&vao); GenFramebuffers(1,&framebuffer);
++        std::fprintf(stderr,"hdr: 16-bit surface ready\n");
++        return true;
++    }
++    bool resize(int w, int h) {
++        if (w == width && h == height && object) return true;
++        release_size();
++        if (w != width || h != height) {
++            context->ClearState();
++            if (width && FAILED(chain->ResizeBuffers(0,UINT(w),UINT(h),DXGI_FORMAT_UNKNOWN,0))) return fail("HDR resize");
++        }
++        width = w; height = h;
++        D3D11_TEXTURE2D_DESC d{};
++        d.Width = UINT(w); d.Height = UINT(h); d.MipLevels = d.ArraySize = 1; d.SampleDesc.Count = 1;
++        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++        const HRESULT hr = device->CreateTexture2D(&d,nullptr,&shared);
++        if (FAILED(hr)) return fail("HDR texture",hr);
++        GenTextures(1,&shared_name);
++        object = DXRegister(interop,shared,shared_name,GL_TEXTURE_2D,0x0002 /* write discard */);
++        if (!object) return fail("shared texture",long(GetLastError()));
++        GenTextures(1,&source); BindTexture(GL_TEXTURE_2D,source);
++        TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
++        TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
++        CopyTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,0,0,w,h,0);
++        composition->Commit();
++        return true;
++    }
++    void find_peak(HMONITOR monitor) {
++        if (monitor == peak_monitor) return;
++        peak_monitor = monitor; peak = 400.0f;
++        IDXGIFactory1* factory = nullptr;
++        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return;
++        IDXGIAdapter1* adapter = nullptr;
++        for (UINT a = 0; factory->EnumAdapters1(a,&adapter) == S_OK; ++a) {
++            IDXGIOutput* output = nullptr;
++            for (UINT o = 0; adapter->EnumOutputs(o,&output) == S_OK; ++o) {
++                IDXGIOutput6* six = nullptr; DXGI_OUTPUT_DESC1 desc{};
++                if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&six))) && SUCCEEDED(six->GetDesc1(&desc)) &&
++                    desc.Monitor == monitor && desc.MaxLuminance > 100.0f) peak = desc.MaxLuminance;
++                drop(six); drop(output);
++            }
++            drop(adapter);
++        }
++        drop(factory);
++    }
++    bool draw(const Monitor& monitor, int w, int h) {
++        constexpr GLenum switches[]{GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_STENCIL_TEST,GL_CULL_FACE,GL_DITHER,GL_FRAMEBUFFER_SRGB};
++        GLboolean on[std::size(switches)];
++        GLint old_program,active,texture,old_vao,old_target,view[4];
++        GetIntegerv(GL_CURRENT_PROGRAM,&old_program); GetIntegerv(GL_ACTIVE_TEXTURE,&active);
++        GetIntegerv(GL_VERTEX_ARRAY_BINDING,&old_vao); GetIntegerv(GL_FRAMEBUFFER_BINDING,&old_target);
++        GetIntegerv(GL_VIEWPORT,view);
++        ActiveTexture(GL_TEXTURE0); GetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
++        for (std::size_t i = 0; i < std::size(switches); ++i) { on[i] = IsEnabled(switches[i]); Disable(switches[i]); }
++        while (GetError() != GL_NO_ERROR) {}
++        bool good = resize(w,h);
++        if (good) {
++            BindTexture(GL_TEXTURE_2D,source);
++            CopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,w,h);
++            good = DXLock(interop,1,&object) != FALSE;
++            if (good) {
++                BindFramebuffer(GL_FRAMEBUFFER,framebuffer);
++                FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,shared_name,0);
++                good = CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++                if (good) {
++                    find_peak(monitor.handle);
++                    const GLfloat light[4]{monitor.white/80.0f,std::max(1.0f,peak/monitor.white),GLfloat(h),0};
++                    UseProgram(program); BindVertexArray(vao); Viewport(0,0,w,h);
++                    Uniform1i(GetUniformLocation(program,"picture"),0);
++                    Uniform4fv(GetUniformLocation(program,"light"),1,light);
++                    DrawArrays(GL_TRIANGLES,0,3);
++                    good = GetError() == GL_NO_ERROR;
++                }
++                DXUnlock(interop,1,&object);
++            }
++        }
++        BindFramebuffer(GL_FRAMEBUFFER,GLuint(old_target)); UseProgram(GLuint(old_program));
++        BindVertexArray(GLuint(old_vao)); BindTexture(GL_TEXTURE_2D,GLuint(texture)); ActiveTexture(GLenum(active));
++        Viewport(view[0],view[1],view[2],view[3]);
++        for (std::size_t i = 0; i < std::size(switches); ++i) if (on[i]) Enable(switches[i]);
++        if (!good) return fail("HDR frame");
++        ID3D11Texture2D* back = nullptr;
++        if (FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back)))) return fail("HDR buffer");
++        context->CopyResource(back,shared);
++        drop(back);
++        return SUCCEEDED(chain->Present(0,0)) || fail("HDR present");
++    }
++    // Development check: "x y r g b" samples of a frame, linear, unit 80 nits.
++    void dump(const char* path) {
++        D3D11_TEXTURE2D_DESC d{}; shared->GetDesc(&d);
++        d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        ID3D11Texture2D* copy = nullptr; D3D11_MAPPED_SUBRESOURCE map{};
++        if (FAILED(device->CreateTexture2D(&d,nullptr,&copy))) return;
++        context->CopyResource(copy,shared);
++        if (SUCCEEDED(context->Map(copy,0,D3D11_MAP_READ,0,&map))) {
++            if (FILE* f = std::fopen(path,"wb")) {
++                std::fprintf(f,"%d %d\n",width,height);
++                for (int y = 0; y < height; ++y)
++                    std::fwrite(static_cast<const char*>(map.pData)+std::size_t(y)*map.RowPitch,8,std::size_t(width),f);
++                std::fclose(f);
++            }
++            context->Unmap(copy,0);
++        }
++        drop(copy);
++    }
++};
++
++int HdrOutput::state(SDL_Window* window) { return window ? monitor_of(window).state : 0; }
++
++bool HdrOutput::present(SDL_Window* window, int width, int height) {
++    // Exercises the whole path on a monitor whose HDR is off (Windows clips it).
++    static const bool forced = std::getenv("GBARECOMP_HDR_TEST") != nullptr;
++    const Monitor& monitor = monitor_of(window);
++    if ((monitor.state != 2 && !forced) || width < 1 || height < 1) { impl_.reset(); return false; }
++    if (failed_) return false;
++    if (!impl_) {
++        impl_ = std::make_unique<Impl>();
++        const HWND hwnd = native_window(window);
++        if (!hwnd || !impl_->open(hwnd,width,height)) { impl_.reset(); failed_ = true; return false; }
++    }
++    if (!impl_->draw(monitor,width,height)) { impl_.reset(); failed_ = true; return false; }
++    if (const char* path = std::getenv("GBARECOMP_HDR_DUMP")) {
++        static int frames = 0;
++        if (++frames == 600) impl_->dump(path);
++    }
++    return true;
++}
++
++void HdrOutput::close() { impl_.reset(); failed_ = false; }
++HdrOutput::HdrOutput() = default;
++HdrOutput::~HdrOutput() = default;
++}
++#else
++namespace gbarecomp {
++struct HdrOutput::Impl {};
++HdrOutput::HdrOutput() = default;
++HdrOutput::~HdrOutput() = default;
++int HdrOutput::state(SDL_Window*) { return 0; }
++bool HdrOutput::present(SDL_Window*, int, int) { return false; }
++void HdrOutput::close() {}
++}
++#endif
+diff --git a/src/runtime/hdr_output.h b/src/runtime/hdr_output.h
+new file mode 100644
+index 0000000..a662840
+--- /dev/null
++++ b/src/runtime/hdr_output.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include <memory>
++struct SDL_Window;
++namespace gbarecomp {
++// Shows the finished OpenGL picture through a 16-bit float Windows surface, so
++// highlights can be brighter than the desktop's white. Only Windows has it.
++class HdrOutput {
++public:
++    HdrOutput();
++    ~HdrOutput();
++    // The window's monitor: 0 no HDR, 1 HDR switched off in Windows, 2 on.
++    static int state(SDL_Window* window);
++    // Presents the current back buffer. False = present it normally: HDR is
++    // off, or this system cannot do it. Call with the renderer flushed.
++    bool present(SDL_Window* window, int width, int height);
++    void close();
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++    bool failed_ = false;
++};
++}
+diff --git a/src/runtime/host_window.cpp b/src/runtime/host_window.cpp
+index 3384dd8..a1c4e7c 100644
+--- a/src/runtime/host_window.cpp
++++ b/src/runtime/host_window.cpp
+@@ -1,3 +1,5 @@
++#include <istream>
++#include <sstream>
+ #include <recomp_input.h>
+ // host_window.cpp — SDL2-backed window. Stubs out when SDL2 isn't found.
+ 
+@@ -31,8 +33,10 @@
+ 
+ #include "color_lut.h"
+ #include "hd_gpu_renderer.h"
++#include "hdr_output.h"
+ #include "host_overlay.h"
+ #include "presentation_layout.h"
++#include "surround_output.h"
+ #include "presentation_settings.h"
+ #include "touch_input.h"
+ #if defined(GBARECOMP_RUNTIME_UI)
+@@ -157,6 +161,36 @@ bool assist_pad_down(SDL_GameController* controller, int binding, ri_pedal_gate*
+     return ri_binding_held(&sample, static_cast<uint32_t>(binding), 15999) != 0;
+ }
+ 
++// ── controls.ini: several keys and pad inputs per action ─────────────────
++const char* g_controls_defaults = nullptr;   // RunOptions::controls_file
++// GBA KEYINPUT bit order, then the host actions.
++constexpr const char* kControlActions[] = {
++    "a", "b", "select", "start", "right", "left", "up", "down", "r", "l",
++    "rewind", "fast_forward", "camera_left", "camera_right", "skip_dialogue"};
++constexpr int kControlCount = 15;
++struct ControlBind {
++    std::vector<SDL_Scancode> keys;
++    std::vector<int> pad;            // button, or 100 + axis * 2 + positive
++};
++ControlBind g_controls[kControlCount];
++std::filesystem::path g_controls_path;
++// Key capture of a controls screen. The captured key stays hidden from the game
++// until it is released, or it would also act on the screen that asked for it.
++enum class Capture { Off, Waiting, Done } g_capture = Capture::Off;
++int g_captured = 0;
++SDL_Scancode g_swallowed = SDL_SCANCODE_UNKNOWN;
++
++bool capture_key(const SDL_Event& e) {
++    if (g_capture != Capture::Waiting || e.type != SDL_KEYDOWN) return false;
++    const SDL_Scancode key = e.key.keysym.scancode;
++    // The function keys belong to save states and to the performance readout.
++    if (e.key.repeat || (key >= SDL_SCANCODE_F1 && key <= SDL_SCANCODE_F12)) return true;
++    g_captured = key == SDL_SCANCODE_ESCAPE ? -1 : int(key);
++    g_capture = Capture::Done;
++    g_swallowed = key;
++    return true;
++}
++
+ // ── MC-WS-002 present-cadence ring ───────────────────────────────────────
+ // Opt-in ring recording EVERY SDL_RenderPresent from window open: wall time
+ // blocked inside the call, entry-to-entry gap, and the DWM composition refresh
+@@ -382,6 +416,12 @@ struct Backend {
+     std::vector<uint32_t> packed_upload;
+     std::vector<uint8_t> presentation_upload;
+     SDL_AudioDeviceID audio_dev = 0;
++    // Bridge playback only; both change while the device is closed or locked.
++    int audio_channels = 2;
++    int audio_rate = 0;
++    bool surround = false;
++    SurroundOutput surround_output;
++    std::vector<int16_t> surround_pcm;
+     SDL_GameController* controller = nullptr;
+     SDL_Rect camera{};
+     SDL_JoystickID      controller_id = -1;
+@@ -518,6 +558,9 @@ struct Backend {
+     bool integer_scale = false;
+     bool scanlines = false;
+     int scanline_strength = 35;
++    bool crt = false, lcd = false;
++    bool hdr = false;
++    HdrOutput hdr_output;
+     std::string launcher_config_path;
+     bool sharp_filter = false;
+ 
+@@ -533,6 +576,12 @@ struct Backend {
+     int pad_axis_dirs[20] = {};
+     int pad_deadzone = 6553;
+ #endif
++    struct Pad {
++        SDL_GameController* pad = nullptr;
++        int sticks[2][2] = {};               // last digital direction per stick axis
++    };
++    std::vector<Pad> pads;                   // every connected pad (controls.ini)
++    int stick_held[2][2] = {};               // the same for the active pad
+     HotkeyBind   hotkeys[HK_COUNT];     // [KeyMap] bindings
+     SDL_Scancode assist_key[2] = {
+         SDL_SCANCODE_1, SDL_SCANCODE_2
+@@ -592,6 +641,7 @@ void close_game_controller(Backend* b) {
+ 
+ #if defined(GBARECOMP_GBA_PAD_BINDS)
+ void load_controller_bindings(Backend* b) {
++    if(g_controls_defaults)return;
+     std::string directory=b->input_config_dir;
+     if(directory.empty()) {char* base=SDL_GetBasePath();if(base){directory=base;SDL_free(base);}}
+     const std::string path=directory+"/input.ini";
+@@ -667,6 +717,101 @@ void open_first_game_controller(Backend* b) {
+     }
+ }
+ 
++// Whichever pad the player touches drives the game, so a second paired pad
++// that connected first cannot hide the one in their hands.
++void track_pads(Backend* b, const SDL_Event& e) {
++    if (e.type == SDL_CONTROLLERDEVICEADDED) {
++        if (SDL_GameController* pad = SDL_GameControllerOpen(e.cdevice.which)) {
++            // A pad that comes back takes the slot it left, so that two players
++            // never end up with each other's pad.
++            const auto slot = [&](SDL_GameController* wanted) {
++                return std::find_if(b->pads.begin(), b->pads.end(), [&](const auto& p) { return p.pad == wanted; });
++            };
++            if (slot(pad) != b->pads.end()) SDL_GameControllerClose(pad);
++            else if (const auto free = slot(nullptr); free != b->pads.end()) *free = {pad};
++            else b->pads.push_back({pad});
++        }
++        return;
++    }
++    if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
++        for (size_t i = 0; i < b->pads.size(); ++i) {
++            if (!b->pads[i].pad ||
++                SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(b->pads[i].pad)) != e.cdevice.which) continue;
++            SDL_GameControllerClose(b->pads[i].pad);
++            b->pads[i] = {};
++            while (!b->pads.empty() && !b->pads.back().pad) b->pads.pop_back();
++            break;
++        }
++        return;
++    }
++    SDL_JoystickID used = -1;
++    if (e.type == SDL_CONTROLLERBUTTONDOWN) used = e.cbutton.which;
++    else if (e.type == SDL_CONTROLLERAXISMOTION && std::abs(int(e.caxis.value)) > 16000) used = e.caxis.which;
++    if (used < 0 || used == b->controller_id) return;
++    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
++        if (SDL_JoystickGetDeviceInstanceID(i) != used) continue;
++        close_game_controller(b);
++        std::memset(b->stick_held, 0, sizeof(b->stick_held));
++        open_game_controller(b, i);
++        return;
++    }
++}
++
++// Turn an analog stick into eight clean directions. The held direction needs
++// less travel to stay on than to start, so a stick resting near an edge does
++// not chatter: many games read two quick taps as a dash.
++void update_sticks(SDL_GameController* pad, int (&sticks)[2][2]) {
++    for (int stick = 0; stick < 2; ++stick) {
++        int* held = sticks[stick];
++        const auto axis = [&](int code) {
++            return SDL_GameControllerGetAxis(pad, SDL_GameControllerAxis(code)) / 32767.0;
++        };
++        const double v[2] = {axis(stick * 2), axis(stick * 2 + 1)};
++        const double reach = std::hypot(v[0], v[1]);
++        const bool on = reach >= (held[0] || held[1] ? 0.30 : 0.45);
++        for (int i = 0; i < 2; ++i) {
++            const int sign = v[i] < 0 ? -1 : 1;
++            held[i] = on && std::abs(v[i]) >= reach * (held[i] == sign ? 0.33 : 0.43) ? sign : 0;
++        }
++    }
++}
++
++bool key_held(int action, const Uint8* keys) {
++    for (SDL_Scancode key : g_controls[action].keys) if (keys[key]) return true;
++    return false;
++}
++
++bool pad_held(SDL_GameController* pad, const int (&sticks)[2][2], int action) {
++    if (!pad || !SDL_GameControllerGetAttached(pad)) return false;
++    for (int code : g_controls[action].pad) {
++        if (code < 100) {
++            if (SDL_GameControllerGetButton(pad, SDL_GameControllerButton(code))) return true;
++            continue;
++        }
++        const int axis = (code - 100) / 2, sign = (code & 1) ? 1 : -1;
++        if (axis < SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
++            if (sticks[axis / 2][axis % 2] == sign) return true;
++        } else if (SDL_GameControllerGetAxis(pad, SDL_GameControllerAxis(axis)) * sign > 9000) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool control_held(Backend* b, int action, const Uint8* keys) {
++    return key_held(action, keys) || pad_held(b->controller, b->stick_held, action);
++}
++
++// KEYINPUT value of one source. A real D-pad cannot press opposite directions.
++template <typename Held> uint16_t gba_keys(const Held& held) {
++    uint16_t keys = 0x03FFu;
++    for (int bit = 0; bit < 10; ++bit)
++        if (held(bit)) keys &= static_cast<uint16_t>(~(1u << bit));
++    if (!(keys & 0x30u)) keys |= 0x30u;
++    if (!(keys & 0xC0u)) keys |= 0xC0u;
++    return keys;
++}
++
+ void open_device_gyro(Backend* b) {
+     if (!b || b->device_gyro) return;
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+@@ -1325,6 +1470,55 @@ SDL_Scancode scancode_from_name(const char* name) {
+     return SDL_SCANCODE_UNKNOWN;
+ }
+ 
++// "[keyboard]" lists SDL scancode names and "[gamepad]" SDL pad names, comma
++// separated. A line replaces that action's previous list; "none" empties it.
++void read_controls(std::istream& in, int sections = 3) {
++    const auto trim = [](std::string s) {
++        const size_t first = s.find_first_not_of(" \t\r"), last = s.find_last_not_of(" \t\r");
++        return first == std::string::npos ? std::string() : s.substr(first, last - first + 1);
++    };
++    int section = 0;
++    for (std::string line; std::getline(in, line);) {
++        line = trim(line);
++        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
++        if (line[0] == '[') {
++            section = line == "[keyboard]" ? 1 : line == "[gamepad]" ? 2 : 0;
++            continue;
++        }
++        const size_t equals = line.find('=');
++        if (!section || equals == std::string::npos) continue;
++        const std::string name = trim(line.substr(0, equals));
++        int action = 0;
++        while (action < kControlCount && SDL_strcasecmp(name.c_str(), kControlActions[action])) ++action;
++        if (action == kControlCount) {
++            std::fprintf(stderr, "controls.ini: unknown action '%s'\n", name.c_str());
++            continue;
++        }
++        ControlBind& bind = g_controls[action];
++        if (!(sections & section)) continue;
++        if (section == 1) bind.keys.clear(); else bind.pad.clear();
++        std::stringstream list(line.substr(equals + 1));
++        for (std::string item; std::getline(list, item, ',');) {
++            item = trim(item);
++            if (item.empty() || !SDL_strcasecmp(item.c_str(), "none")) continue;
++            int code = -1;
++            if (section == 1) {
++                const SDL_Scancode key = scancode_from_name(item.c_str());
++                if (key != SDL_SCANCODE_UNKNOWN) { bind.keys.push_back(key); continue; }
++            } else {
++                code = SDL_GameControllerGetButtonFromString(item.c_str());
++                const char end = item.back();
++                if (code < 0 && (end == '+' || end == '-')) {
++                    const int axis = SDL_GameControllerGetAxisFromString(item.substr(0, item.size() - 1).c_str());
++                    if (axis >= 0) code = assist_pad_axis(axis, end == '+');
++                }
++                if (code >= 0) { bind.pad.push_back(code); continue; }
++            }
++            std::fprintf(stderr, "controls.ini: unknown input '%s' for %s\n", item.c_str(), name.c_str());
++        }
++    }
++}
++
+ // Parse a [KeyMap] value ("Ctrl+R", "Alt+Return", "F", "" = unbound) into a
+ // HotkeyBind. Mirrors the format recomp-ui's hotkey editor writes
+ // (SDL keycode name with Ctrl+/Alt+/Shift+ prefixes).
+@@ -1416,10 +1610,15 @@ runtime::ColorSettings resolve_color_settings(const char* toml_screen) {
+ void gba_audio_callback(void* userdata, Uint8* stream, int len) {
+     auto* b = static_cast<Backend*>(userdata);
+     SDL_memset(stream, 0, len);
+-    int frames = len / static_cast<int>(2 * sizeof(int16_t));
+     if (b && b->audio_mtx) {
+         SDL_LockMutex(b->audio_mtx);
+-        if (b->bridge_ready)
++        const int frames = len / static_cast<int>(b->audio_channels * sizeof(int16_t));
++        if (b->bridge_ready && b->surround) {
++            b->surround_pcm.resize(std::size_t(frames) * 2);
++            rab_pull(&b->bridge, b->surround_pcm.data(), frames);
++            b->surround_output.process(b->surround_pcm.data(), std::size_t(frames),
++                                       reinterpret_cast<int16_t*>(stream));
++        } else if (b->bridge_ready && b->audio_channels == 2)
+             rab_pull(&b->bridge, reinterpret_cast<int16_t*>(stream), frames);
+         SDL_UnlockMutex(b->audio_mtx);
+     } else {
+@@ -1750,7 +1949,8 @@ bool runtime_ui_event(Backend* b, const SDL_Event& e) {
+         const bool down = e.type == SDL_CONTROLLERBUTTONDOWN;
+         SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+         if (button == SDL_CONTROLLER_BUTTON_LEFTSTICK || button == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
+-            if (down) runtime_ui_toggle(ui);
++            // A pushed left stick is easy to click by accident mid-fight.
++            if (down && !(g_controls_defaults && button == SDL_CONTROLLER_BUTTON_LEFTSTICK)) runtime_ui_toggle(ui);
+             return true;
+         }
+         if (down && pad &&
+@@ -1818,9 +2018,13 @@ bool runtime_ui_event(Backend* b, const SDL_Event& e) {
+         switch (e.key.keysym.scancode) {
+             case SDL_SCANCODE_ESCAPE:
+             case SDL_SCANCODE_AC_BACK: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
++            case SDL_SCANCODE_W: if (!g_controls_defaults) { mapped = false; break; } [[fallthrough]];
+             case SDL_SCANCODE_UP: input = RECOMP_RUNTIME_UI_INPUT_UP; break;
++            case SDL_SCANCODE_S: if (!g_controls_defaults) { mapped = false; break; } [[fallthrough]];
+             case SDL_SCANCODE_DOWN: input = RECOMP_RUNTIME_UI_INPUT_DOWN; break;
++            case SDL_SCANCODE_A: if (!g_controls_defaults) { mapped = false; break; } [[fallthrough]];
+             case SDL_SCANCODE_LEFT: input = RECOMP_RUNTIME_UI_INPUT_LEFT; break;
++            case SDL_SCANCODE_D: if (!g_controls_defaults) { mapped = false; break; } [[fallthrough]];
+             case SDL_SCANCODE_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
+             case SDL_SCANCODE_RETURN:
+             case SDL_SCANCODE_SPACE: input = RECOMP_RUNTIME_UI_INPUT_ACCEPT; break;
+@@ -1895,6 +2099,94 @@ void HostWindow::report_graphics_error(const char* reason) {
+         std::fprintf(stderr, "[gbarecomp:graphics] Could not display the error: %s\n", SDL_GetError());
+ }
+ 
++static int g_prefer_display = -1;
++void HostWindow::prefer_display(int index) { g_prefer_display = index; }
++int HostWindow::display_count() {
++    return SDL_WasInit(SDL_INIT_VIDEO) ? std::max(0, SDL_GetNumVideoDisplays()) : 0;
++}
++const char* HostWindow::display_name(int index) {
++    const char* name = SDL_GetDisplayName(index);
++    return name ? name : "";
++}
++
++static int display_under_pointer() {
++    int mx = 0, my = 0;
++    SDL_GetGlobalMouseState(&mx, &my);
++    const SDL_Point pointer{mx, my};
++    for (int d = 0; d < SDL_GetNumVideoDisplays(); ++d) {
++        SDL_Rect bounds{};
++        if (SDL_GetDisplayBounds(d, &bounds) == 0 && SDL_PointInRect(&pointer, &bounds)) return d;
++    }
++    return 0;
++}
++
++int HostWindow::display_index() const {
++    if (!open_ || !impl_) return -1;
++    return SDL_GetWindowDisplayIndex(static_cast<const Backend*>(impl_)->window);
++}
++
++void HostWindow::move_to_display(int index) {
++    if (!open_ || !impl_) return;
++    auto* b = static_cast<Backend*>(impl_);
++    if (index < 0 || index >= SDL_GetNumVideoDisplays()) index = display_under_pointer();
++    if (index == SDL_GetWindowDisplayIndex(b->window)) return;
++    const int mode = b->fullscreen;
++    set_fullscreen(0);
++    int w = 0, h = 0;
++    SDL_GetWindowSize(b->window, &w, &h);
++    SDL_Rect usable{};
++    if (SDL_GetDisplayUsableBounds(index, &usable) == 0 && (w > usable.w || h > usable.h))
++        SDL_SetWindowSize(b->window, std::min(w, usable.w * 3 / 4), std::min(h, usable.h * 3 / 4));
++    SDL_SetWindowPosition(b->window, SDL_WINDOWPOS_CENTERED_DISPLAY(index),
++                          SDL_WINDOWPOS_CENTERED_DISPLAY(index));
++    if (mode) set_fullscreen(mode);
++}
++
++int HostWindow::usable_height() const {
++    if (!open_ || !impl_) return 0;
++    auto* window = static_cast<const Backend*>(impl_)->window;
++    SDL_Rect usable{};
++    if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(window), &usable) != 0) return 0;
++    int top = 0, bottom = 0;
++    if (SDL_GetWindowBordersSize(window, &top, nullptr, &bottom, nullptr) != 0 || top <= 0) {
++        top = 40; bottom = 10;   // not decorated yet
++    }
++    return usable.h - top - bottom;
++}
++
++void HostWindow::set_window_size(int width, int height) {
++    if (!open_ || !impl_ || width < 1 || height < 1) return;
++    auto* b = static_cast<Backend*>(impl_);
++    if (b->fullscreen) return;
++    const int room = usable_height();
++    SDL_Rect usable{};
++    SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(b->window), &usable);
++    if (room > 0 && height > room) { width = int(int64_t(width) * room / height); height = room; }
++    if (usable.w > 0 && width > usable.w) { height = int(int64_t(height) * usable.w / width); width = usable.w; }
++    SDL_RestoreWindow(b->window);
++    SDL_SetWindowSize(b->window, width, height);
++    const int at = SDL_WINDOWPOS_CENTERED_DISPLAY(SDL_GetWindowDisplayIndex(b->window));
++    SDL_SetWindowPosition(b->window, at, at);
++}
++
++void HostWindow::set_filters(bool crt, bool lcd) {
++    if (!open_ || !impl_) return;
++    auto* b = static_cast<Backend*>(impl_);
++    b->crt = crt;
++    b->lcd = lcd && !crt;
++}
++
++int HostWindow::hdr_state() const {
++    return open_ && impl_ ? HdrOutput::state(static_cast<const Backend*>(impl_)->window) : 0;
++}
++
++void HostWindow::set_hdr(bool enabled) {
++    if (!open_ || !impl_) return;
++    auto* b = static_cast<Backend*>(impl_);
++    b->hdr = enabled;
++    if (!enabled) b->hdr_output.close();
++}
++
+ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+                       const char* screen, bool linear_filter, bool sharp_filter,
+                       bool resize_driven_view,
+@@ -2022,9 +2314,27 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+     // Explicit unattended native-front-end override; owner handoffs omit it.
+     if (const char* hidden = std::getenv("GBARECOMP_QA_HIDDEN"); hidden && hidden[0] == '1')
+         window_flags = (window_flags & ~SDL_WINDOW_SHOWN) | SDL_WINDOW_HIDDEN;
++    // Open on the monitor the player is using: the one under the pointer.
++    int window_pos = SDL_WINDOWPOS_CENTERED;
++#if !defined(__ANDROID__)
++    if (g_prefer_display >= 0 && g_prefer_display < SDL_GetNumVideoDisplays()) {
++        window_pos = SDL_WINDOWPOS_CENTERED_DISPLAY(g_prefer_display);
++    } else {
++        int mx = 0, my = 0;
++        SDL_GetGlobalMouseState(&mx, &my);
++        const SDL_Point pointer{mx, my};
++        for (int d = 0; d < SDL_GetNumVideoDisplays(); ++d) {
++            SDL_Rect bounds{};
++            if (SDL_GetDisplayBounds(d, &bounds) == 0 && SDL_PointInRect(&pointer, &bounds)) {
++                window_pos = SDL_WINDOWPOS_CENTERED_DISPLAY(d);
++                break;
++            }
++        }
++    }
++#endif
+     b->window = SDL_CreateWindow(title ? title : "gbarecomp",
+-                                 SDL_WINDOWPOS_CENTERED,
+-                                 SDL_WINDOWPOS_CENTERED,
++                                 window_pos,
++                                 window_pos,
+                                  win_w, win_h,
+                                  window_flags);
+     if (!b->window) {
+@@ -2292,6 +2602,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+             // after roughly four video frames have been queued.
+         } else {
+             b->audio_mtx = SDL_CreateMutex();
++            b->audio_rate = got.freq;
+             rab_config cfg;
+             rab_config_defaults(&cfg);
+             cfg.channels    = 2;
+@@ -2639,6 +2950,8 @@ void HostWindow::close() {
+     if (b->bridge_ready) rab_free(&b->bridge);
+     if (b->audio_mtx) SDL_DestroyMutex(b->audio_mtx);
+     close_game_controller(b);
++    for (const auto& pad : b->pads) if (pad.pad) SDL_GameControllerClose(pad.pad);
++    b->pads.clear();
+     if (b->device_gyro) SDL_SensorClose(b->device_gyro);
+ #if defined(__ANDROID__)
+     // The process outlives a game session (a launcher Activity can keep it),
+@@ -2656,6 +2969,7 @@ void HostWindow::close() {
+     runtime_imgui_shutdown(b);
+ #endif
+     rp_sdl2_reset_sharp(b->presentation);
++    b->hdr_output.close();
+     b->hd_gpu.reset();
+     if (b->texture)   rp_sdl2_destroy(b->presentation);
+     if (b->renderer)  SDL_DestroyRenderer(b->renderer);
+@@ -2963,7 +3277,25 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
+     const SDL_Rect destination{layout.x, layout.y, layout.width, layout.height};
+     SDL_RenderCopy(b->renderer, frame_texture, nullptr, &destination);
+ #else
+-    if (!b->expanded_view && !b->resize_driven_view && !b->integer_scale) {
++    // CRT, LCD and scanline looks replace the plain copy.
++    HdGpuRenderer::ScreenLook look;
++    look.crt = b->crt;
++    look.lcd = b->lcd;
++    // At less than 2x there is no room for a dark half-scanline.
++    if (b->scanlines && layout.height >= b->base_h * 2) look.scanlines = b->scanline_strength / 100.0f;
++    bool look_drawn = false;
++    if (look.any() && b->hd_gpu) {
++        float part[4] = {0, 0, 1, 1};
++        if (cropped) {
++            part[0] = float(crop.x) / b->base_w; part[1] = float(crop.y) / b->base_h;
++            part[2] = float(crop.w) / b->base_w; part[3] = float(crop.h) / b->base_h;
++        }
++        look_drawn = b->hd_gpu->draw_look(frame_texture, look, part, layout.x, layout.y,
++                                          layout.width, layout.height, cropped ? crop.w : b->base_w,
++                                          cropped ? crop.h : b->base_h, drawable_h);
++    }
++    if (look_drawn) {
++    } else if (!b->expanded_view && !b->resize_driven_view && !b->integer_scale) {
+         SDL_RenderCopy(b->renderer, frame_texture, nullptr, nullptr);
+     } else {
+         if (layout.width > 0 && layout.height > 0) {
+@@ -2990,7 +3322,10 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
+ #endif
+     // Present-time CRT-style bands never alter the guest framebuffer or HD
+     // readback. At less than 2x there is no room for a dark half-scanline.
+-    if (b->scanlines && b->scanline_strength > 0 && layout.height >= b->base_h * 2) {
++#if defined(__ANDROID__)
++    const bool look_drawn = false;
++#endif
++    if (!look_drawn && b->scanlines && b->scanline_strength > 0 && layout.height >= b->base_h * 2) {
+         int logical_w = 0, logical_h = 0;
+         SDL_RenderGetLogicalSize(b->renderer, &logical_w, &logical_h);
+         SDL_RenderSetLogicalSize(b->renderer, 0, 0);
+@@ -3038,7 +3373,10 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
+     }
+     // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
+     // and stamp the DWM refresh counter into the cadence ring.
+-    if (b->cadence.active()) {
++    if (b->hdr && !cap_frame && SDL_RenderFlush(b->renderer) == 0 &&
++        b->hdr_output.present(b->window, drawable_w, drawable_h)) {
++        // Shown through the HDR surface.
++    } else if (b->cadence.active()) {
+         const uint64_t cad_qpc0 = SDL_GetPerformanceCounter();
+         SDL_RenderPresent(b->renderer);
+         b->cadence.record(cad_qpc0, SDL_GetPerformanceCounter(), b->fullscreen);
+@@ -3092,6 +3430,20 @@ void HostWindow::load_input_config(const char* dir,
+         }
+     });
+ 
++    if (g_controls_defaults) {
++        std::istringstream defaults(g_controls_defaults);
++        read_controls(defaults);
++        const std::filesystem::path path = std::filesystem::path(dir) / "controls.ini";
++        std::error_code ignored;
++        if (!std::filesystem::exists(path, ignored)) std::ofstream(path) << g_controls_defaults;
++        else if (std::ifstream file{path}) read_controls(file);
++        g_controls_path = path;
++        // F and Tab sit next to or under the movement keys: the readout moves
++        // to F10 and fast-forward is an action of controls.ini.
++        b->hotkeys[HK_DISPLAY_PERF] = parse_hotkey("F10");
++        b->hotkeys[HK_TURBO] = {};
++    }
++
+     // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
+     ini_scan_section(config_path.c_str(), "KeyMap",
+                      [b](const char* key, const char* val) {
+@@ -3126,6 +3478,10 @@ void HostWindow::load_input_config(const char* dir,
+ #endif
+     });
+ #if defined(GBARECOMP_GBA_PAD_BINDS)
++    if (g_controls_defaults) {
++        for (int i = 0; i < 2; ++i) { b->assist_key[i] = SDL_SCANCODE_UNKNOWN; b->assist_pad[i] = 0; }
++        b->preferred_pad_guid.clear();
++    }
+     if(!b->preferred_pad_guid.empty() && b->controller) {
+         char guid[40];SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(
+             SDL_GameControllerGetJoystick(b->controller)),guid,sizeof(guid));
+@@ -3136,6 +3492,139 @@ void HostWindow::load_input_config(const char* dir,
+ #endif
+ }
+ 
++void HostWindow::use_controls_file(const char* defaults) {
++    g_controls_defaults = defaults;
++    if (!defaults) return;
++    std::istringstream in(defaults);
++    read_controls(in);
++}
++
++namespace {
++// Rewrites the [keyboard] values and leaves everything else in the file alone.
++void save_controls_keys() {
++    if (g_controls_path.empty()) return;
++    std::vector<std::string> lines;
++    {
++        std::ifstream in(g_controls_path);
++        for (std::string line; std::getline(in, line);) lines.push_back(line);
++    }
++    std::string values[kControlCount];
++    bool written[kControlCount] = {};
++    for (int i = 0; i < kControlCount; ++i) {
++        for (SDL_Scancode key : g_controls[i].keys)
++            values[i] += (values[i].empty() ? "" : ", ") + std::string(SDL_GetScancodeName(key));
++        if (values[i].empty()) values[i] = "none";
++    }
++    std::vector<std::string> out;
++    bool keyboard = false, found = false;
++    const auto rest = [&] {
++        size_t at = out.size();
++        while (at && out[at - 1].empty()) --at;
++        for (int i = 0; i < kControlCount; ++i)
++            if (!written[i] && i != 10)
++                out.insert(out.begin() + std::ptrdiff_t(at++), std::string(kControlActions[i]) + " = " + values[i]);
++    };
++    for (const std::string& line : lines) {
++        const size_t first = line.find_first_not_of(" \t\r");
++        if (first != std::string::npos && line[first] == '[') {
++            if (keyboard) rest();
++            keyboard = line.compare(first, 10, "[keyboard]") == 0;
++            found |= keyboard;
++        }
++        const size_t equals = line.find('=');
++        int action = kControlCount;
++        if (keyboard && first != std::string::npos && line[first] != ';' && line[first] != '#' &&
++            equals != std::string::npos) {
++            std::string name = line.substr(first, equals - first);
++            name.erase(name.find_last_not_of(" \t") + 1);
++            for (action = 0; action < kControlCount; ++action)
++                if (!SDL_strcasecmp(name.c_str(), kControlActions[action])) break;
++        }
++        if (action < kControlCount) {
++            out.push_back(std::string(kControlActions[action]) + " = " + values[action]);
++            written[action] = true;
++        } else {
++            out.push_back(line);
++        }
++    }
++    if (!found) out.push_back("[keyboard]");
++    if (keyboard || !found) rest();
++    const std::filesystem::path temporary = g_controls_path.string() + ".tmp";
++    {
++        std::ofstream file(temporary);
++        for (const std::string& line : out) file << line << '\n';
++        if (!file.flush()) return;
++    }
++    std::error_code error;
++    std::filesystem::rename(temporary, g_controls_path, error);
++    if (error) std::fprintf(stderr, "controls.ini: %s\n", error.message().c_str());
++}
++}  // namespace
++
++int controls_action_count() { return kControlCount; }
++
++const char* controls_keys(int action) {
++    static std::string text;
++    text.clear();
++    if (action >= 0 && action < kControlCount)
++        for (SDL_Scancode key : g_controls[action].keys) {
++            const char* name = SDL_GetKeyName(SDL_GetKeyFromScancode(key));
++            if (!name || !*name) name = SDL_GetScancodeName(key);
++            text += (text.empty() ? "" : ",") + std::string(name);
++        }
++    return text.c_str();
++}
++
++const char* controls_pad(int action) {
++    static std::string text;
++    text.clear();
++    if (action >= 0 && action < kControlCount)
++        for (int code : g_controls[action].pad) {
++            const char* name = code < 100
++                ? SDL_GameControllerGetStringForButton(SDL_GameControllerButton(code))
++                : SDL_GameControllerGetStringForAxis(SDL_GameControllerAxis((code - 100) / 2));
++            if (!name) continue;
++            text += (text.empty() ? "" : ",") + std::string(name);
++            if (code >= 100) text += code & 1 ? '+' : '-';
++        }
++    return text.c_str();
++}
++
++void controls_capture(bool active) {
++    g_capture = active ? Capture::Waiting : Capture::Off;
++    g_captured = 0;
++}
++
++int controls_captured() {
++    if (g_capture != Capture::Done) return 0;
++    g_capture = Capture::Off;
++    return g_captured;
++}
++
++void controls_set_key(int action, int scancode) {
++    if (action < 0 || action >= kControlCount || scancode <= 0 || scancode >= SDL_NUM_SCANCODES) return;
++    const SDL_Scancode key = SDL_Scancode(scancode);
++    auto& own = g_controls[action].keys;
++    const SDL_Scancode old = own.empty() ? SDL_SCANCODE_UNKNOWN : own.front();
++    for (int i = 0; i < kControlCount; ++i) {
++        if (i == action) continue;
++        auto& keys = g_controls[i].keys;
++        const auto it = std::find(keys.begin(), keys.end(), key);
++        if (it == keys.end()) continue;
++        if (keys.size() > 1 || old == SDL_SCANCODE_UNKNOWN) keys.erase(it);
++        else *it = old;
++    }
++    own.assign(1, key);
++    save_controls_keys();
++}
++
++void controls_reset_keys() {
++    if (!g_controls_defaults) return;
++    std::istringstream in(g_controls_defaults);
++    read_controls(in, 1);
++    save_controls_keys();
++}
++
+ bool HostWindow::assist_tools_enabled() const {
+     if (!open_ || !impl_) return true;
+     return static_cast<const Backend*>(impl_)->assist_tools;
+@@ -3163,6 +3652,14 @@ void HostWindow::set_fullscreen(int mode) {
+     Uint32 flag = mode == 2 ? SDL_WINDOW_FULLSCREEN
+                 : mode == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP
+                             : 0;
++    if (mode == 2) {
++        // Without an explicit mode SDL picks the one closest to the window
++        // size, which drops the monitor to a tiny resolution.
++        SDL_DisplayMode desktop;
++        const int display = SDL_GetWindowDisplayIndex(b->window);
++        if (display >= 0 && SDL_GetDesktopDisplayMode(display, &desktop) == 0)
++            SDL_SetWindowDisplayMode(b->window, &desktop);
++    }
+     if (SDL_SetWindowFullscreen(b->window, flag) == 0) {
+         b->fullscreen = mode;
+         // Record which panel/mode the cadence data now runs on.
+@@ -3178,6 +3675,13 @@ int HostWindow::fullscreen() const {
+     return static_cast<const Backend*>(impl_)->fullscreen;
+ }
+ 
++int HostWindow::display_height() const {
++    if (!open_ || !impl_) return 0;
++    const int display = SDL_GetWindowDisplayIndex(static_cast<const Backend*>(impl_)->window);
++    SDL_DisplayMode mode{};
++    return display >= 0 && SDL_GetDesktopDisplayMode(display, &mode) == 0 ? mode.h : 0;
++}
++
+ void HostWindow::adjust_scale(int delta) {
+     if (!open_ || !impl_) return;
+ #if defined(__ANDROID__)
+@@ -3203,6 +3707,53 @@ void HostWindow::set_volume(int pct) {
+     b->volume = pct;
+ }
+ 
++// Channels of the player's speaker setup, as Windows has it configured.
++static int speaker_channels() {
++    if (const char* forced = std::getenv("GBARECOMP_AUDIO_CHANNELS")) return std::atoi(forced);
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++    char* name = nullptr;
++    SDL_AudioSpec spec{};
++    if (SDL_GetDefaultAudioInfo(&name, &spec, 0) == 0) {
++        SDL_free(name);
++        return spec.channels;
++    }
++#endif
++    return 2;
++}
++
++void HostWindow::set_surround(bool enabled) {
++    if (!open_ || !impl_) return;
++    auto* b = static_cast<Backend*>(impl_);
++    if (b->surround == enabled || !b->audio_dev || b->audio_direct || !b->audio_mtx) return;
++    const int speakers = enabled ? speaker_channels() : 2;
++    const int channels = speakers >= 8 ? 8 : speakers >= 6 ? 6 : 2;
++    const auto apply = [&](int n) {
++        SDL_LockMutex(b->audio_mtx);
++        b->audio_channels = n;
++        b->surround = enabled;
++        b->surround_output.reset(b->audio_rate, n);
++        SDL_UnlockMutex(b->audio_mtx);
++    };
++    if (channels == b->audio_channels) { apply(channels); }
++    else {
++        const bool playing = SDL_GetAudioDeviceStatus(b->audio_dev) == SDL_AUDIO_PLAYING;
++        const char* named = std::getenv("GBARECOMP_AUDIO_DEVICE");
++        SDL_CloseAudioDevice(b->audio_dev);
++        b->audio_dev = 0;
++        for (const int n : {channels, 2}) {
++            SDL_AudioSpec want{}, got{};
++            want.freq = b->audio_rate; want.format = AUDIO_S16SYS; want.channels = Uint8(n);
++            want.samples = 1024; want.callback = gba_audio_callback; want.userdata = b;
++            apply(n);
++            b->audio_dev = SDL_OpenAudioDevice(named && *named ? named : nullptr, 0, &want, &got, 0);
++            if (b->audio_dev) break;
++        }
++        if (b->audio_dev && playing) SDL_PauseAudioDevice(b->audio_dev, 0);
++    }
++    std::fprintf(stderr, "host_window: sound=%s channels=%d rate=%d device=%u\n",
++                 enabled ? "surround" : "stereo", b->audio_channels, b->audio_rate, unsigned(b->audio_dev));
++}
++
+ int HostWindow::volume() const {
+     if (!open_ || !impl_) return 100;
+     return static_cast<const Backend*>(impl_)->volume;
+@@ -3536,6 +4087,8 @@ HostWindow::Events HostWindow::pump() {
+ 
+     SDL_Event e;
+     while (SDL_PollEvent(&e)) {
++        if (g_controls_defaults) track_pads(b, e);
++        if (capture_key(e)) continue;
+ #if SDL_VERSION_ATLEAST(2,0,4)
+         if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
+             if (b->hd_gpu) b->hd_gpu->reset(e.type == SDL_RENDER_DEVICE_RESET);
+@@ -3798,8 +4351,21 @@ HostWindow::Events HostWindow::pump() {
+     // Build the GBA KEYINPUT value from current keyboard state via the
+     // rebindable table (keybinds.ini; defaults in kDefaultBinds).
+     const Uint8* ks = SDL_GetKeyboardState(nullptr);
++    static const Uint8 no_keys[SDL_NUM_SCANCODES] = {};
++    if (g_swallowed != SDL_SCANCODE_UNKNOWN && !ks[g_swallowed]) g_swallowed = SDL_SCANCODE_UNKNOWN;
++    if (g_capture != Capture::Off || g_swallowed != SDL_SCANCODE_UNKNOWN) ks = no_keys;
+     uint16_t keys = 0x03FFu;  // all released
+-    for (int bit = 0; bit < 10; ++bit) {
++    if (g_controls_defaults) {
++        if (b->controller) update_sticks(b->controller, b->stick_held);
++        keys = gba_keys([&](int bit) { return control_held(b, bit, ks); });
++        ev.device_keys[0] = gba_keys([&](int bit) { return key_held(bit, ks); });
++        for (auto& pad : b->pads) {
++            if (ev.device_count >= int(std::size(ev.device_keys))) break;
++            if (pad.pad) { update_sticks(pad.pad, pad.sticks); ++ev.device_connected; }
++            ev.device_keys[ev.device_count++] =
++                gba_keys([&](int bit) { return pad_held(pad.pad, pad.sticks, bit); });
++        }
++    } else for (int bit = 0; bit < 10; ++bit) {
+         SDL_Scancode sc = b->bind_sc[bit];
+         if (sc != SDL_SCANCODE_UNKNOWN && ks[sc])
+             keys &= static_cast<uint16_t>(~(1u << bit));
+@@ -3808,7 +4374,7 @@ HostWindow::Events HostWindow::pump() {
+     // SDL's standard controller vocabulary maps naturally to the ten GBA
+     // inputs. Keyboard and controller are additive so either can be used at
+     // any time, including while testing motion.
+-    if (b->controller && SDL_GameControllerGetAttached(b->controller)) {
++    if (!g_controls_defaults && b->controller && SDL_GameControllerGetAttached(b->controller)) {
+ #if defined(GBARECOMP_GBA_PAD_BINDS)
+         /* Older UI pins supply ten sources; newer pins append ten alternate
+          * sources. Rebuild KEYINPUT from all held sources on every poll. */
+@@ -3849,8 +4415,10 @@ HostWindow::Events HostWindow::pump() {
+     }
+     ev.keyinput = keys;
+ #if defined(GBARECOMP_RUNTIME_UI)
+-    if (b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui))
++    if (b->runtime_ui && recomp_runtime_ui_is_open(b->runtime_ui)) {
+         ev.keyinput = 0x03FFu;
++        for (auto& device : ev.device_keys) device = 0x03FFu;
++    }
+     // The Select+Start chord was for the menu: keep both from the game until
+     // they are released, so closing the menu doesn't hand it a held Start.
+     if (b->runtime_ui_chord_held) {
+@@ -3928,8 +4496,14 @@ HostWindow::Events HostWindow::pump() {
+          ks[fast_sc]) || assist_control_down(b, b->assist_pad[1]))
+         ev.fast_forward = true;
+ 
++    if (g_controls_defaults) {
++        if (control_held(b, 11, ks)) ev.fast_forward = true;
++        ev.host_actions = uint32_t(control_held(b, 12, ks)) | uint32_t(control_held(b, 13, ks)) << 1 |
++                          uint32_t(control_held(b, 14, ks)) << 2;
++    }
++
+     const SDL_Scancode rewind_sc = b->assist_key[0];
+-    const bool rewind_down =
++    const bool rewind_down = (g_controls_defaults && control_held(b, 10, ks)) ||
+         (rewind_sc > SDL_SCANCODE_UNKNOWN && rewind_sc < SDL_NUM_SCANCODES &&
+          ks[rewind_sc]) || assist_control_down(b, b->assist_pad[0]);
+     const Uint32 rewind_now = SDL_GetTicks();
+@@ -3997,8 +4571,20 @@ void HostWindow::load_input_config(const char* /*dir*/,
+                                    const char* /*keybinds_filename*/) {}
+ void HostWindow::set_fullscreen(int /*mode*/) {}
+ int  HostWindow::fullscreen() const { return 0; }
++int  HostWindow::display_height() const { return 0; }
++void HostWindow::prefer_display(int) {}
++int  HostWindow::display_count() { return 0; }
++const char* HostWindow::display_name(int) { return ""; }
++int  HostWindow::display_index() const { return -1; }
++void HostWindow::move_to_display(int) {}
++void HostWindow::set_window_size(int, int) {}
++int  HostWindow::usable_height() const { return 0; }
++void HostWindow::set_filters(bool, bool) {}
++int  HostWindow::hdr_state() const { return 0; }
++void HostWindow::set_hdr(bool) {}
+ void HostWindow::adjust_scale(int /*delta*/) {}
+ void HostWindow::set_volume(int /*pct*/) {}
++void HostWindow::set_surround(bool) {}
+ int  HostWindow::volume() const { return 100; }
+ int  HostWindow::window_scale() const { return 1; }
+ void HostWindow::set_linear_filter(bool /*enabled*/) {}
+diff --git a/src/runtime/host_window.h b/src/runtime/host_window.h
+index e970555..2a1500a 100644
+--- a/src/runtime/host_window.h
++++ b/src/runtime/host_window.h
+@@ -79,6 +79,10 @@ public:
+     bool set_surface_size(int base_w, int base_h);
+     bool drawable_size(int* width, int* height) const;
+ 
++    // Call before open(): use one controls.ini, created from `defaults`, for the
++    // keyboard and every connected pad. See RunOptions::controls_file.
++    static void use_controls_file(const char* defaults);
++
+     // Load player keybinds + system hotkeys from `dir` (the exe directory):
+     //   * keybinds.ini — recomp-ui's generic keybinds format ([player1],
+     //     SDL scancode names). Absent file => the built-in defaults below,
+@@ -103,9 +107,32 @@ public:
+     // Out-of-range values clamp to 0..2. fullscreen() reports the current mode.
+     void set_fullscreen(int mode);
+     int  fullscreen() const;
++    // Desktop height of the monitor holding the window; 0 when unknown.
++    int  display_height() const;
++    // Monitors, in SDL order. prefer_display() before open() replaces the
++    // default (the monitor under the pointer); an unknown index is ignored.
++    static void prefer_display(int index);
++    static int  display_count();
++    static const char* display_name(int index);
++    int  display_index() const;
++    // Moves the window, keeping its mode. -1 = the monitor under the pointer.
++    void move_to_display(int index);
++    // Client size of the windowed mode, kept inside the desktop.
++    void set_window_size(int width, int height);
++    // Largest client height a normal window can have on its monitor.
++    int  usable_height() const;
++    // Display looks drawn over the copy to the window (scanlines join them).
++    void set_filters(bool crt, bool lcd);
++    // HDR output: 0 the monitor has none, 1 it is switched off in Windows, 2
++    // ready. Cheap to call often.
++    int  hdr_state() const;
++    void set_hdr(bool enabled);
+     void adjust_scale(int delta);       // integer window scale, clamped 1..8
+     void set_volume(int pct);           // 0..100, applied to pushed samples
+     int  volume() const;
++    // Surround: 5.1 or 7.1 when Windows has such speakers, otherwise a wider
++    // two-channel picture. Off = the exact stereo mix.
++    void set_surround(bool enabled);
+     int  window_scale() const;
+     void set_linear_filter(bool enabled);
+     bool linear_filter() const;
+@@ -236,6 +263,11 @@ public:
+         // GBA KEYINPUT layout. Active-low: 1 = released, 0 = pressed.
+         // Bits: 0=A 1=B 2=Sel 3=Sta 4=Right 5=Left 6=Up 7=Down 8=R 9=L.
+         uint16_t keyinput = 0x03FF;
++        // The same keys split by device, see gbarecomp::HostDevices. Filled
++        // only when the title draws its own controls screen.
++        int      device_count = 1;
++        int      device_connected = 1;
++        uint16_t device_keys[5] = {0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x3FF};
+         // Edge-triggered save-state slot hotkeys. F1..F9 load slot
+         // 1..9; Shift+F1..F9 save slot 1..9. 0 = no request this pump.
+         // The caller acts on these at the top of the loop (a clean
+@@ -252,6 +284,8 @@ public:
+         // held (default Tab). Uncaps the frame limiter for as long as it's
+         // down.
+         bool     fast_forward = false;
++        // Held camera actions, see ExtendedViewFrameInfo::host_actions.
++        uint32_t host_actions = 0;
+         // Repeating global Assist binding. It fires immediately, then every
+         // half-second while held so one-second rewind steps move backward at
+         // approximately normal speed.
+diff --git a/src/runtime/mod_function_hooks.cpp b/src/runtime/mod_function_hooks.cpp
+index 97c69d0..416186b 100644
+--- a/src/runtime/mod_function_hooks.cpp
++++ b/src/runtime/mod_function_hooks.cpp
+@@ -3,11 +3,13 @@
+ #include "mod_function_hooks.h"
+ 
+ #include <atomic>
++#include <cstdio>
+ #include <cstring>
+ 
+ namespace {
+ 
+-constexpr int kMaxFunctionHooks = 32;
++constexpr int kMaxFunctionHooks = 1024;
++constexpr int kHookBuckets = 1024;  // Power of two.
+ 
+ struct FunctionHook {
+     const char* id = nullptr;
+@@ -15,13 +17,21 @@ struct FunctionHook {
+     int thumb = 0;
+     std::atomic<int> enabled{0};
+     GBAModFunctionEntryCallback callback = nullptr;
++    int next = 0;  // Next hook in the same bucket, as index + 1; 0 ends it.
+ };
+ 
+ FunctionHook g_hooks[kMaxFunctionHooks];
+ int g_count = 0;
++// Heads of the per-address chains (index + 1), so that a dispatch only looks at
++// the hooks that can match, however many are registered.
++int g_buckets[kHookBuckets] = {};
+ std::atomic<int> g_active{0};
+ std::atomic<uint64_t> g_hits{0};
+ 
++int bucket_of(uint32_t pc) {
++    return static_cast<int>(((pc >> 1) ^ (pc >> 11)) & (kHookBuckets - 1));
++}
++
+ }  // namespace
+ 
+ extern "C" int gba_mod_register_function_entry_plugin(
+@@ -34,13 +44,21 @@ extern "C" int gba_mod_register_function_entry_plugin(
+             existing.thumb == thumb && existing.callback == cb)
+             return 1;  // Idempotent registration of this exact hook.
+     }
+-    if (g_count == kMaxFunctionHooks) return 0;
++    if (g_count == kMaxFunctionHooks) {
++        std::fprintf(stderr, "[mods] hook limit (%d) reached: '%s' at 0x%08X "
++                     "was NOT registered\n", kMaxFunctionHooks, id, addr);
++        return 0;
++    }
+     FunctionHook& hook = g_hooks[g_count++];
+     hook.id = id;
+     hook.addr = addr;
+     hook.thumb = thumb;
+     hook.enabled.store(0, std::memory_order_relaxed);
+     hook.callback = cb;
++    // Append at the tail: hooks on one address run in registration order.
++    int* link = &g_buckets[bucket_of(addr)];
++    while (*link) link = &g_hooks[*link - 1].next;
++    *link = g_count;
+     return 1;
+ }
+ 
+@@ -79,8 +97,8 @@ extern "C" int gba_mod_function_entry(uint32_t addr, int thumb,
+     if (g_active.load(std::memory_order_acquire) == 0 || !cpu) return 0;
+     const uint32_t pc = addr & ~1u;
+     const int mode = thumb ? 1 : 0;
+-    for (int i = 0; i < g_count; ++i) {
+-        const FunctionHook& hook = g_hooks[i];
++    for (int i = g_buckets[bucket_of(pc)]; i; i = g_hooks[i - 1].next) {
++        const FunctionHook& hook = g_hooks[i - 1];
+         if (!hook.enabled.load(std::memory_order_acquire) ||
+             hook.addr != pc || hook.thumb != mode) continue;
+         // A decline is observational: speculative callback writes cannot leak
+diff --git a/src/runtime/native_gpu_shader.h b/src/runtime/native_gpu_shader.h
+index 042fbc8..adf9e4a 100644
+--- a/src/runtime/native_gpu_shader.h
++++ b/src/runtime/native_gpu_shader.h
+@@ -9,6 +9,7 @@ uniform sampler2D grading, window_plane;
+ uniform isampler2D policy_plane, metadata;
+ uniform int graded, scale, view_width, window_pass;
+ uniform int previous_weight;
++uniform vec4 exact[160];  // GbaNativeDrawFrame::kMaxExact pairs of texel rows
+ int row_id, native_y, native_left, row_flags, physical_x, sub_x, sub_y;
+ uint byte_at(int offset) { return texelFetch(raster_plane,ivec2(offset,row_id),0).r; }
+ int half_at(int offset) { return int(byte_at(offset)|(byte_at(offset+1)<<8u)); }
+@@ -56,6 +57,11 @@ void insert_pixel(inout Pixel top,inout Pixel second,Pixel candidate) {
+ int displacement(int delta,int subpixel) {
+     return floor_div(delta*previous_weight + ((2*subpixel+1)*32768)/scale,65536);
+ }
++// Texel at the center of this output pixel, or of the native one at 1x.
++vec2 exact_texel(int index,int x,int y) {
++    vec3 p=vec3(float(x)+(float(sub_x)+0.5)/float(scale),float(y)+(float(sub_y)+0.5)/float(scale),1.0);
++    return vec2(dot(exact[index*2].xyz,p),dot(exact[index*2+1].xyz,p));
++}
+ // 0: outside the OBJ, 1: transparent texel inside its area, 2: opaque texel.
+ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,out int mode,out int key) {
+     int base=96+index*8;
+@@ -74,9 +80,10 @@ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,o
+     if((sx&256)!=0)sx-=512;if(sy>=160)sy-=256;
+     int tile=a2&1023;
+     if((dispcnt&7)>=3 && tile<512)return 0;
+-    int object_scale=256;
++    int object_scale=256,exact_index=-1;
+     if(!stencil) {
+         ivec4 placement=meta(index);int flags=placement.w;
++        if((flags&65536)!=0)exact_index=(flags>>17)&127;
+         if((flags&1)!=0) {
+             if((flags&2)==0)return 0;
+             sx=placement.x;sy=placement.y;object_scale=placement.z;
+@@ -90,7 +97,8 @@ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,o
+         if((flags&8)!=0)x=modulo(x,240);
+     }
+     ivec2 point=ivec2(x-sx,y-sy);
+-    if(affine) {
++    if(exact_index>=0)point=ivec2(floor(exact_texel(exact_index,x,y)));
++    else if(affine) {
+         ivec2 bounds=dimensions*(doubled?2:1);
+         if(any(lessThan(point,ivec2(0))) || any(greaterThanEqual(point,bounds)))return 0;
+         if((a0&4096)!=0) {
+@@ -210,6 +218,9 @@ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
+         u=a.x+d.x*sub_y/scale+(physical_x-native_left)*pa+pa*sub_x/scale;
+         v=a.y+d.y*sub_y/scale+(physical_x-native_left)*pc+pc*sub_x/scale;
+     }
++    if(affine && (flags&8)!=0) {
++        vec2 texel=floor(exact_texel(flags>>4,x,y)*256.0);u=int(texel.x);v=int(texel.y);
++    }
+     int tx=floor256(u),ty=floor256(v);
+     if(affine) {
+         int size=128<<((cnt>>14)&3);
+@@ -334,7 +345,10 @@ void main() {
+     Pixel object=empty_pixel();
+     ivec4 world=meta(133);
+     bool world_clip=(row_flags&512)!=0 && margin && (hx-shift<world.z || hx-shift>=world.w);
+-    if((dispcnt&4096)!=0)for(int index=0;index<128;++index) {
++    // Slots 139 onward list, in OAM order, the objects that can touch this row.
++    int row_objects=(dispcnt&4096)!=0?meta(139).x:0;
++    for(int entry=0;entry<row_objects;++entry) {
++        int index=meta(140+entry/4)[entry%4];
+         ivec4 placement=meta(index);bool bypass=(row_flags&1)==0 && (row_flags&4)!=0 && margin && (placement.w&4)!=0;
+         if((control&16)==0 && !bypass)continue;
+         if(world_clip && (placement.w&32768)==0)continue;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 4739a12..debd9e1 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -166,6 +166,21 @@ uint8_t solar_host_brightness() {
+ }  // namespace
+ 
+ namespace gbarecomp {
++bool g_mod_fast_forward = false;
++void request_fast_forward(bool on) { g_mod_fast_forward = on; }
++
++namespace {
++HostDevices g_host_devices;
++std::uint16_t (*g_key_router)(const HostDevices&, std::uint16_t) = nullptr;
++
++std::uint16_t route_keys(const HostDevices& devices, std::uint16_t merged) {
++    g_host_devices = devices;
++    return g_key_router ? g_key_router(devices, merged) : merged;
++}
++}  // namespace
++
++const HostDevices& host_devices() { return g_host_devices; }
++void set_key_router(std::uint16_t (*router)(const HostDevices&, std::uint16_t)) { g_key_router = router; }
+ namespace {
+ 
+ // Standard carts expose at most 32 MiB. GBA Video movie cartridges use a
+@@ -221,6 +236,7 @@ struct Args {
+     // 2 exclusive (SDL_WINDOW_FULLSCREEN). --fullscreen (bare) = 1;
+     // --fullscreen=<0|1|2> selects explicitly.
+     int fullscreen = 0;
++    bool fullscreen_set = false;  // explicit CLI choice
+     int  volume = 100;            // --volume 0..100: pushed-sample gain
+     int audio_rate = 65536;       // Preferred host rate; source PCM retains its true rate.
+     bool linear_filter = false;   // --linear-filter 1: linear texture scaling
+@@ -258,6 +274,7 @@ struct Args {
+     // legacy `widescreen=N` inputs are converted immediately to 240 + 2*N so
+     // there is never a second source of truth downstream.
+     int view_width = 240;
++    bool view_width_set = false;  // explicit CLI choice
+     // Opt-in policy where the window drawable aspect selects view_width live.
+     // Authorization remains game-owned through RunOptions::resize_driven_view.
+     bool resize_view = false;
+@@ -277,6 +294,186 @@ struct Args {
+     bool start_paused = false;
+ };
+ 
++// Player display choices for RunOptions::monitor_resolution titles.
++struct ScreenPrefs {
++    std::filesystem::path path;  // empty = feature off
++    int fullscreen = 1;
++    int resolution = 0;          // picture height; 0 = match the monitor
++    int widescreen = 1;          // titles with a fixed 16:9 view only
++    int monitor = -1;            // SDL index; -1 = the one under the pointer
++    int fps = -1;                // -1 = the title's default
++    int crt = 0, scanlines = 0, lcd = 0, hdr = 0;
++    int volume = -1;             // 0..100; -1 = the launch setting
++    int surround = 0;
++    bool base_linear = false;    // the filter chosen outside this file
++
++    void load() {
++        std::ifstream in(path);
++        std::string line;
++        while (std::getline(in, line)) {
++            int v = 0;
++            if (std::sscanf(line.c_str(), "fullscreen=%d", &v) == 1) fullscreen = std::clamp(v, 0, 2);
++            else if (std::sscanf(line.c_str(), "widescreen=%d", &v) == 1) widescreen = v != 0;
++            else if (std::sscanf(line.c_str(), "resolution=%d", &v) == 1)
++                resolution = v <= 0 ? 0 : v <= 16 ? v * 160 : std::clamp(v, 160, 4320);  // <= 16: old scale
++            else if (std::sscanf(line.c_str(), "monitor=%d", &v) == 1) monitor = std::max(v, -1);
++            else if (std::sscanf(line.c_str(), "fps=%d", &v) == 1) fps = std::clamp(v, -1, 1);
++            else if (std::sscanf(line.c_str(), "crt=%d", &v) == 1) crt = v != 0;
++            else if (std::sscanf(line.c_str(), "scanlines=%d", &v) == 1) scanlines = v != 0;
++            else if (std::sscanf(line.c_str(), "lcd=%d", &v) == 1) lcd = v != 0;
++            else if (std::sscanf(line.c_str(), "hdr=%d", &v) == 1) hdr = v != 0;
++            else if (std::sscanf(line.c_str(), "volume=%d", &v) == 1) volume = std::clamp(v, -1, 100);
++            else if (std::sscanf(line.c_str(), "surround=%d", &v) == 1) surround = v != 0;
++        }
++        if (crt) lcd = 0;
++    }
++    void save() const {
++        if (path.empty()) return;
++        std::ofstream out(path, std::ios::trunc);
++        out << "fullscreen=" << fullscreen << "\nresolution=" << resolution
++            << "\nwidescreen=" << widescreen << "\nmonitor=" << monitor << "\nfps=" << fps
++            << "\ncrt=" << crt << "\nscanlines=" << scanlines << "\nlcd=" << lcd
++            << "\nhdr=" << hdr << "\nvolume=" << volume << "\nsurround=" << surround << "\n";
++    }
++    // Smallest whole scale that covers the monitor's height.
++    static int monitor_scale(const HostWindow& win) {
++        const int h = win.display_height();
++        return h > 0 ? std::clamp((h + 159) / 160, 1, 16) : 4;
++    }
++    int scale(const HostWindow& win) const {
++        return resolution ? std::clamp((resolution + 159) / 160, 1, 27) : monitor_scale(win);
++    }
++    int width(int height) const { return widescreen ? (height * 16 + 8) / 9 : height * 3 / 2; }
++    // Usual picture heights the window's monitor can show.
++    static std::vector<int> heights(const HostWindow& win) {
++        std::vector<int> out;
++        const int top = win.display_height();
++        for (const int h : {480, 720, 900, 1080, 1440, 2160})
++            if (h <= top || (!top && h <= 1080)) out.push_back(h);
++        return out;
++    }
++    // Brings the window and the drawing scale in line with the choices.
++    void apply_size(HostWindow& win, int* internal) const {
++        if (!win.fullscreen() && resolution) win.set_window_size(width(resolution), resolution);
++        const int s = scale(win), shown = win.fullscreen() ? win.display_height() : resolution;
++        if (internal) *internal = s;
++        // A chosen size rarely fits the screen a whole number of times.
++        win.set_linear_filter(base_linear || (resolution && shown % (s * 160) != 0));
++    }
++    void apply_looks(HostWindow& win) const {
++        win.set_filters(crt != 0, lcd != 0);
++        win.set_scanlines(scanlines != 0, win.scanline_strength());
++        win.set_hdr(hdr != 0);
++        if (fps >= 0) win.set_fps_readout(fps != 0);
++        if (volume >= 0) win.set_volume(volume);
++        win.set_surround(surround != 0);
++    }
++};
++
++// What a title's own video screen reads and asks for. Requests wait for the
++// next input pump: they arrive in the middle of a guest frame.
++struct VideoLink {
++    ScreenPrefs* prefs = nullptr;
++    HostWindow* win = nullptr;
++    int* internal = nullptr;
++    bool offscreen = false;      // unattended capture: leave the window alone
++    std::vector<std::pair<VideoSetting, int>> queue;
++
++    void apply() {
++        if (queue.empty() || !prefs) return;
++        const auto asked = std::move(queue);
++        queue.clear();
++        for (const auto& [what, v] : asked) {
++            switch (what) {
++            case VideoSetting::Resolution: {
++                const auto h = ScreenPrefs::heights(*win);
++                prefs->resolution = v > 0 && v <= int(h.size()) ? h[v - 1] : 0;
++                if (!offscreen) prefs->apply_size(*win, internal);
++                break;
++            }
++            case VideoSetting::Mode:
++                prefs->fullscreen = std::clamp(v, 0, 2);
++                if (offscreen) break;
++                win->set_fullscreen(prefs->fullscreen);
++                prefs->apply_size(*win, internal);
++                break;
++            case VideoSetting::Monitor:
++                prefs->monitor = v - 1;
++                if (offscreen) break;
++                win->move_to_display(prefs->monitor);
++                if (prefs->resolution > win->display_height()) prefs->resolution = 0;
++                prefs->apply_size(*win, internal);
++                break;
++            case VideoSetting::Fps: prefs->fps = v != 0; break;
++            case VideoSetting::Crt: prefs->crt = v != 0; if (v) prefs->lcd = 0; break;
++            case VideoSetting::Scanlines: prefs->scanlines = v != 0; break;
++            case VideoSetting::Lcd: prefs->lcd = v != 0; if (v) prefs->crt = 0; break;
++            case VideoSetting::Hdr: prefs->hdr = v != 0; break;
++            case VideoSetting::Volume: prefs->volume = std::clamp(v * 5, 0, 100); break;
++            case VideoSetting::Surround: prefs->surround = v != 0; break;
++            }
++        }
++        prefs->apply_looks(*win);
++        prefs->save();
++    }
++};
++VideoLink g_video;
++}  // namespace
++
++bool video_available() { return g_video.prefs != nullptr; }
++int video_choices(VideoSetting what) {
++    if (!g_video.prefs) return 0;
++    switch (what) {
++    case VideoSetting::Resolution: return 1 + int(ScreenPrefs::heights(*g_video.win).size());
++    case VideoSetting::Mode: return 3;
++    case VideoSetting::Monitor: return 1 + HostWindow::display_count();
++    case VideoSetting::Volume: return 21;
++    default: return 2;
++    }
++}
++int video_get(VideoSetting what) {
++    const ScreenPrefs* p = g_video.prefs;
++    if (!p) return 0;
++    for (auto it = g_video.queue.rbegin(); it != g_video.queue.rend(); ++it)
++        if (it->first == what) return it->second;
++    switch (what) {
++    case VideoSetting::Resolution: {
++        const auto h = ScreenPrefs::heights(*g_video.win);
++        const auto it = std::find(h.begin(), h.end(), p->resolution);
++        return it == h.end() ? 0 : 1 + int(it - h.begin());
++    }
++    case VideoSetting::Mode: return p->fullscreen;
++    case VideoSetting::Monitor: return p->monitor < HostWindow::display_count() ? p->monitor + 1 : 0;
++    case VideoSetting::Fps: return p->fps > 0;
++    case VideoSetting::Crt: return p->crt;
++    case VideoSetting::Scanlines: return p->scanlines;
++    case VideoSetting::Lcd: return p->lcd;
++    case VideoSetting::Hdr: return p->hdr;
++    case VideoSetting::Volume: return (g_video.win->volume() + 2) / 5;
++    case VideoSetting::Surround: return p->surround;
++    }
++    return 0;
++}
++void video_set(VideoSetting what, int choice) {
++    if (g_video.prefs) g_video.queue.emplace_back(what, std::clamp(choice, 0, video_choices(what) - 1));
++}
++std::string video_label(VideoSetting what, int choice) {
++    if (!g_video.prefs || choice < 1) return {};
++    if (what == VideoSetting::Resolution) {
++        const auto h = ScreenPrefs::heights(*g_video.win);
++        if (choice > int(h.size())) return {};
++        return std::to_string(g_video.prefs->width(h[choice - 1])) + " x " + std::to_string(h[choice - 1]);
++    }
++    if (what == VideoSetting::Monitor && choice <= HostWindow::display_count())
++        return std::to_string(choice) + ": " + HostWindow::display_name(choice - 1);
++    return {};
++}
++int video_hdr_state() { return g_video.win ? g_video.win->hdr_state() : 0; }
++namespace { bool g_quit_requested = false; }
++void request_quit() { g_quit_requested = true; }
++
++namespace {
++
+ #if defined(GBARECOMP_RUNTIME_UI)
+ // Engine-owned extra item: which slot the menu's Save/Load act on. The
+ // standard catalog's save_state/load_state are bare actions with no slot
+@@ -294,6 +491,7 @@ struct Args {
+ #define GBARECOMP_UI_KEY_SCANLINE_STRENGTH "graphics.scanline_strength"
+ 
+ struct RuntimeUiContext {
++    ScreenPrefs* screen = nullptr;
+     HostWindow* window = nullptr;
+     gba::GbaAudio* audio = nullptr;
+     RecompRuntimeUi* ui = nullptr;
+@@ -325,7 +523,7 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE) == 0) *out = c->window->window_scale();
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VIEW_MODE) == 0) *out = c->view_mode;
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_RESOLUTION_SCALE) == 0 && c->internal_resolution)
+-        *out = *c->internal_resolution;
++        *out = c->screen ? c->screen->resolution : *c->internal_resolution;
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER) == 0) *out = c->window->linear_filter();
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE) == 0) *out = c->window->integer_scale();
+     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_SCANLINES) == 0) *out = c->window->scanlines();
+@@ -358,30 +556,58 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+ int runtime_ui_set(void* opaque, const RecompRuntimeUiItem* item, int value) {
+     auto* c = static_cast<RuntimeUiContext*>(opaque);
+     if (!c || !c->window || !item) return 0;
+-    if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_FULLSCREEN) == 0) c->window->set_fullscreen(value);
++    if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_FULLSCREEN) == 0) {
++        c->window->set_fullscreen(value);
++        if (c->screen) {
++            c->screen->fullscreen = c->window->fullscreen();
++            c->screen->apply_size(*c->window, c->internal_resolution);
++            c->screen->save();
++        }
++    }
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE) == 0)
+         c->window->adjust_scale(value - c->window->window_scale());
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VIEW_MODE) == 0) {
+         c->view_mode = value;
+         c->view_mode_dirty = true;
+-    } else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_RESOLUTION_SCALE) == 0 && c->internal_resolution)
+-        *c->internal_resolution = std::clamp(value, 1, int(gba::GbaHighResolutionFrame::kMaxScale));
++        if (c->screen) {
++            c->screen->widescreen = value != RECOMP_RUNTIME_UI_VIEW_NATIVE;
++            c->screen->save();
++        }
++    } else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_RESOLUTION_SCALE) == 0 && c->internal_resolution) {
++        if (c->screen) {
++            c->screen->resolution = std::clamp(value, 0, 4320);
++            c->screen->apply_size(*c->window, c->internal_resolution);
++            c->screen->save();
++        } else *c->internal_resolution = std::clamp(value, 1, int(gba::GbaHighResolutionFrame::kMaxScale));
++    }
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER) == 0)
++    {
+         c->window->set_linear_filter(value != 0);
++        if (c->screen) c->screen->base_linear = value != 0;
++    }
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE) == 0)
+         c->window->set_integer_scale(value != 0);
+     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_SCANLINES) == 0)
++    {
+         c->window->set_scanlines(value != 0, c->window->scanline_strength());
++        if (c->screen) { c->screen->scanlines = value != 0; c->screen->save(); }
++    }
+     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_SCANLINE_STRENGTH) == 0)
+         c->window->set_scanlines(c->window->scanlines(), value);
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_AUDIO) == 0)
+         c->window->set_audio_enabled(value != 0);
+     else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VOLUME) == 0)
++    {
+         c->window->set_volume(value);
++        if (c->screen) { c->screen->volume = c->window->volume(); c->screen->save(); }
++    }
+     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_STATE_SLOT) == 0)
+         c->state_slot = std::clamp(value, 1, c->state_slot_count);
+     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_FPS) == 0)
++    {
+         c->window->set_fps_readout(value != 0);
++        if (c->screen) { c->screen->fps = value != 0; c->screen->save(); }
++    }
+     else if (std::strcmp(item->key, kTouchControlsUiKey) == 0)
+         return touch_controls_ui_set(c->window, value);
+     else if (std::strcmp(item->key, GBARECOMP_UI_KEY_AUDIO_ENHANCED) == 0 && c->audio) {
+@@ -1084,6 +1310,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+         if (s == "--view-width") {
+             const char* v = need_value("--view-width");
+             if (!v) return false;
++            args->view_width_set = true;
+             if (!parse_int(v, &args->view_width) || args->view_width < 240) {
+                 if (err) *err = "invalid --view-width value (expected >= 240)";
+                 return false;
+@@ -1155,6 +1382,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+             continue;
+         }
+         if (s == "--fullscreen") {
++            args->fullscreen_set = true;
+             args->fullscreen = 1;  // bare flag: borderless (back-compat)
+             continue;
+         }
+@@ -1167,6 +1395,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+             if (v < 0) v = 0;
+             if (v > 2) v = 2;
+             args->fullscreen = v;
++            args->fullscreen_set = true;
+             continue;
+         }
+         if (s == "--audio-rate") {
+@@ -1491,6 +1720,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+     gba::g_rom_read32_override = nullptr;
+     gba::g_ws_tilemap_provider = nullptr;
+     gba::g_ws_obj_x_provider = nullptr;
++    gba::g_ws_exact_affine_provider = nullptr;
+     gba::g_ws_obj_attr_x_provider = nullptr;
+     gba::g_ws_obj_native_clip = 0;
+     gba::g_ws_obj_world_bounds_provider = nullptr;
+@@ -1858,6 +2088,19 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+ #if defined(GBARECOMP_DEFERRED_HD_EXPERIMENT) && !defined(GBARECOMP_GPU_HD_EXPERIMENT)
+     ppu.set_deferred_hd_rendering(true);
+ #endif
++    ScreenPrefs screen_prefs;
++    const bool use_screen_prefs = args.window && opts.monitor_resolution &&
++        opts.high_resolution_affine_provider &&
++        (!gbarecomp::capture::requested() || std::getenv("GBARECOMP_SCREEN_FILE"));
++    if (use_screen_prefs) {
++        // Unattended captures only read the display choices they are given.
++        const char* file = std::getenv("GBARECOMP_SCREEN_FILE");
++        screen_prefs.path = file && *file ? std::filesystem::path(file) : player_dir / "screen.ini";
++        screen_prefs.load();
++        if (!args.view_width_set && opts.max_view_width > 240 && opts.launcher_expose_widescreen)
++            args.view_width = screen_prefs.widescreen
++                ? std::min<int>(opts.max_view_width, (160 * 16 + 4) / 9) : 240;
++    }
+     if (args.internal_resolution > 1 && !opts.high_resolution_affine_provider) {
+         std::fprintf(stderr, "This game has not enabled higher internal resolution.\n");
+         return 1;
+@@ -2769,6 +3012,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+ 
+     // Install presentation policy before either execution path starts. TCP
+     // stepping must exercise the same frame callback as normal/windowed play.
++    std::uint32_t host_actions = 0;
+     auto publish_extended_view_frame = [&]() {
+         if (!opts.extended_view_frame) return;
+         ExtendedViewFrameInfo info{};
+@@ -2782,6 +3026,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+         info.extra_bottom = ppu.view_extra_bottom();
+         info.io = bus.io().raw();
+         info.io_size = gba::GbaIo::kIoSize;
++        info.vram = bus.vram_read_view().data();
++        info.oam = bus.oam_ptr();
++        info.pal = bus.pal_ptr();
++        info.iwram = bus.iwram_ptr();
++        info.host_actions = host_actions;
+         opts.extended_view_frame(&info);
+     };
+     // Validation-only constant writes (GameShark-style), applied at every
+@@ -3684,6 +3933,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+ #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
+         win.prefer_gpu_hd(true);
+ #endif
++        HostWindow::use_controls_file(opts.controls_file);
++        if (use_screen_prefs) HostWindow::prefer_display(screen_prefs.monitor);
+         if (!win.open(args.scale, ppu.render_width(), ppu.render_height(),
+                       runtime_title,
+                       args.screen.empty() ? nullptr : args.screen.c_str(),
+@@ -3808,11 +4059,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                          "(guest-thread commands, pause/resume, captures and savestates)\n",
+                          observe_port);
+         }
++        const bool offscreen = gbarecomp::capture::requested();
++        if (use_screen_prefs && !offscreen) {
++            if (!args.fullscreen_set) args.fullscreen = screen_prefs.fullscreen;
++        }
+         if (args.fullscreen) win.set_fullscreen(args.fullscreen);
+         win.set_volume(args.volume);
+         win.set_fps_readout(opts.show_fps_by_default);
++        if (use_screen_prefs) {
++            screen_prefs.base_linear = args.linear_filter;
++            if (screen_prefs.fps < 0) screen_prefs.fps = opts.show_fps_by_default;
++            if (args.scanlines) screen_prefs.scanlines = 1;
++            if (!offscreen)
++                screen_prefs.apply_size(win, args.internal_resolution_set ? nullptr : &args.internal_resolution);
++            screen_prefs.apply_looks(win);
++            g_video = {&screen_prefs, &win, &args.internal_resolution, offscreen, {}};
++        }
+ #if defined(GBARECOMP_RUNTIME_UI)
+         runtime_ui_context.window = &win;
++        if (use_screen_prefs) runtime_ui_context.screen = &screen_prefs;
+         runtime_ui_context.audio = &bus.audio();
+         runtime_ui_context.gyro_sensitivity = &args.gyro_sensitivity;
+         runtime_ui_context.assist_tools_exposed = opts.expose_assist_tools;
+@@ -3879,6 +4144,36 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                 RECOMP_RUNTIME_UI_CHOICE, 1, gba::GbaHighResolutionFrame::kMaxScale, 1,
+                 resolution_choices, sizeof(resolution_choices) / sizeof(*resolution_choices), resolution_values
+             };
++            if (use_screen_prefs) {
++                // Rendered picture sizes up to the monitor's height. The menu
++                // keeps pointers, so these live as long as the process.
++                static std::vector<std::string> labels;
++                static std::vector<const char*> names;
++                static std::vector<int> values;
++                labels.clear(); names.clear(); values.clear();
++                labels.push_back("Auto (monitor)");
++                values.push_back(0);
++                auto sizes = ScreenPrefs::heights(win);
++                if (screen_prefs.resolution &&
++                    std::find(sizes.begin(), sizes.end(), screen_prefs.resolution) == sizes.end())
++                    sizes.push_back(screen_prefs.resolution);
++                std::sort(sizes.begin(), sizes.end());
++                for (const int h : sizes) {
++                    labels.push_back(std::to_string(h) + "p");
++                    values.push_back(h);
++                }
++                for (const auto& label : labels) names.push_back(label.c_str());
++                RecompRuntimeUiItem monitor_item = resolution_item;
++                monitor_item.label = "Resolution";
++                monitor_item.description = "Picture size the game is drawn at. Lower it if the game runs slowly. "
++                                           "Characters and menus keep their original artwork.";
++                monitor_item.minimum = 0;
++                monitor_item.maximum = 4320;
++                monitor_item.choices = names.data();
++                monitor_item.choice_count = names.size();
++                monitor_item.choice_values = values.data();
++                runtime_ui_extras.push_back(monitor_item);
++            } else
+             runtime_ui_extras.push_back(resolution_item);
+         }
+         runtime_ui_config.features |=
+@@ -4170,6 +4465,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+     struct InputTraceEvent {
+         uint64_t frame = 0;
+         uint16_t keyinput = 0x03FFu;
++        int second = -1;   // optional third column: keys of a second device
+     };
+     const char* input_record_env = std::getenv("GBARECOMP_INPUT_RECORD");
+     const char* input_replay_env = std::getenv("GBARECOMP_INPUT_REPLAY");
+@@ -4216,7 +4512,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+     std::size_t input_replay_index = 0;
+     if (capture_script_requested) {
+         for (const auto& e : capture_script)
+-            input_replay_events.push_back({e.frame, e.keyinput});
++            input_replay_events.push_back({e.frame, e.keyinput, -1});
+     } else if (input_replay_requested) {
+         std::ifstream replay(input_replay_env);
+         if (!replay) {
+@@ -4233,8 +4529,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+             if (line.empty() || line[0] == '#') continue;
+             unsigned long long frame = 0;
+             unsigned keyinput = 0;
+-            if (std::sscanf(line.c_str(), "%llu,0x%x", &frame, &keyinput) != 2 ||
+-                keyinput > 0x03FFu ||
++            unsigned second = 0;
++            const int fields = std::sscanf(line.c_str(), "%llu,0x%x,0x%x", &frame, &keyinput, &second);
++            if (fields < 2 || keyinput > 0x03FFu || second > 0x03FFu ||
+                 (have_previous && frame < previous_frame)) {
+                 std::fprintf(stderr,
+                              "[gbarecomp:runtime] invalid input trace line: %s\n",
+@@ -4243,7 +4540,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                 return 1;
+             }
+             input_replay_events.push_back(
+-                {static_cast<uint64_t>(frame), static_cast<uint16_t>(keyinput)});
++                {static_cast<uint64_t>(frame), static_cast<uint16_t>(keyinput),
++                 fields > 2 ? static_cast<int>(second) : -1});
+             previous_frame = static_cast<uint64_t>(frame);
+             have_previous = true;
+         }
+@@ -4268,9 +4566,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                input_replay_events[input_replay_index + 1].frame <= frame) {
+             ++input_replay_index;
+         }
+-        if (input_replay_events[input_replay_index].frame <= frame)
+-            bus.io().set_keyinput(
+-                input_replay_events[input_replay_index].keyinput);
++        const InputTraceEvent& event = input_replay_events[input_replay_index];
++        if (event.frame > frame) return;
++        HostDevices devices;
++        devices.keys[0] = event.keyinput;
++        if (event.second >= 0) devices.keys[devices.count++] = static_cast<uint16_t>(event.second);
++        devices.connected = devices.count;
++        bus.io().set_keyinput(route_keys(devices, devices.keys[0] & devices.keys[1]));
+     };
+ 
+     // Optional monotonic-pump Assist action script for automated validation.
+@@ -4398,6 +4700,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+     }
+ #endif
+     auto pump_host_input = [&]() {
++        if (g_quit_requested) host_quit = true;
+         if (!args.window) return;
+ #ifdef GBARECOMP_DESKTOP_REVIEW
+         review.poll();
+@@ -4405,6 +4708,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+         capture_rewind_point();
+         if (observer_exited.load()) host_quit = true;
+         auto ev = win.pump();
++        g_video.apply();
++        host_actions = ev.host_actions;
+         if (observer) {
+             observer_mailbox.poll([&](const std::string& command,
+                                      recomp::diagnostics::MailboxReply& reply) {
+@@ -4450,7 +4755,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+         // Recorded inputs own the guest during diagnostic playback.
+         const bool sim_inputs_locked = input_replay_requested || diag.playing() ||
+                                        (pump_mid_frame && diag.recording());
+-        if (!sim_inputs_locked) bus.io().set_keyinput(ev.keyinput);
++        if (!sim_inputs_locked) {
++            HostDevices devices;
++            devices.count = ev.device_count;
++            devices.connected = ev.device_connected;
++            std::copy(std::begin(ev.device_keys), std::end(ev.device_keys), devices.keys);
++            bus.io().set_keyinput(route_keys(devices, ev.keyinput));
++        }
+         if (bus.gyro().active() && !sim_inputs_locked) {
+             // Mouse-drag is angular velocity, not absolute angle: moving while
+             // held produces rotation and holding still returns to center.
+@@ -4563,20 +4874,38 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+ #endif
+         fast_forward_active = assist_tools_enabled() &&
+                               (ev.fast_forward || fast_forward_latched);
++        fast_forward_active = fast_forward_active || g_mod_fast_forward;
+         // System hotkeys (config.ini [KeyMap], rebindable in the launcher).
+         if (ev.toggle_fullscreen) {
+             // Toggle between windowed and the configured mode. A session
+             // launched windowed (args.fullscreen == 0) defaults its on-mode
+             // to borderless (1); a session launched into a specific mode
+             // toggles back into that same mode.
+-            const int on_mode = args.fullscreen ? args.fullscreen : 1;
++            const int on_mode = g_video.prefs && screen_prefs.fullscreen ? screen_prefs.fullscreen
++                              : args.fullscreen ? args.fullscreen : 1;
+             win.set_fullscreen(win.fullscreen() ? 0 : on_mode);
++            if (!screen_prefs.path.empty()) {
++                screen_prefs.fullscreen = win.fullscreen();
++                if (win.fullscreen()) args.fullscreen = win.fullscreen();
++                screen_prefs.apply_size(win, &args.internal_resolution);
++                screen_prefs.save();
++            }
+         }
+         if (ev.window_bigger)  win.adjust_scale(+1);
+         if (ev.window_smaller) win.adjust_scale(-1);
+         if (ev.volume_up)   win.set_volume(win.volume() + 10);
+         if (ev.volume_down) win.set_volume(win.volume() - 10);
+-        if (ev.toggle_fps)  win.set_fps_readout(!win.fps_readout());
++        if ((ev.volume_up || ev.volume_down) && !screen_prefs.path.empty()) {
++            screen_prefs.volume = win.volume();
++            screen_prefs.save();
++        }
++        if (ev.toggle_fps) {
++            win.set_fps_readout(!win.fps_readout());
++            if (!screen_prefs.path.empty()) {
++                screen_prefs.fps = win.fps_readout();
++                screen_prefs.save();
++            }
++        }
+         if (ev.toggle_pause) {
+             host_paused = !host_paused;
+             // Realign the pacer on unpause so it doesn't burn the
+@@ -5120,6 +5449,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                 // the whole session, so the outer loop's auto-flush never runs.
+                 maybe_flush_battery(frame);
+                 if (phase_active) fp_t3 = FramePhaseRing::now_ns();
++                // Wait first, read the devices last: whatever is pressed during
++                // the wait still reaches the frame that is about to run.
++                // Banked frames: this present covers every guest frame since the
++                // last one (normally 1; 2 after a stale-frame skip).
++                if (present_frame && pacer) pacer->wait_for_next_frame(frame - last_presented_frame);
+                 pump_mid_frame = repeated_boundary;
+                 pump_host_input();
+                 pump_mid_frame = false;
+@@ -5139,17 +5473,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                 if (diag.playing() && (diag.finished() || diag.failed()))
+                     host_quit = true;
+                 if (phase_active) fp_t4 = FramePhaseRing::now_ns();
+-                // Banked frames for the pacer: this present covers every guest
+-                // frame since the last one (normally 1; 2 after a stale-frame
+-                // skip). The pacer throttles all of them.
+-                const uint64_t banked_frames = frame - last_presented_frame;
+                 last_presented_frame = frame;
+                 if (present_frame) {
+                     ++frames_presented;
+                     if ((args.frames >= 0 && frames_presented >= args.frames) ||
+                         gbarecomp::capture::should_exit())
+                         host_quit = true;
+-                    if (pacer) pacer->wait_for_next_frame(banked_frames);
+                 }
+                 if (phase_active) {
+                     frame_phase.record(frame, fp_tp, fp_t0, fp_t1, fp_t2, fp_t3,
+@@ -5578,6 +5907,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                 if (phase_active) fp_t2 = FramePhaseRing::now_ns();
+                 drain_host_audio();
+                 if (phase_active) fp_t3 = FramePhaseRing::now_ns();
++                // Wait first, read the devices last: whatever is pressed during
++                // the wait still reaches the frame that is about to run.
++                // Banked frames: this present covers every guest frame since the
++                // last one (normally 1; 2 after a stale-frame skip).
++                if (present_frame && pacer) pacer->wait_for_next_frame(frame - last_presented_frame);
+                 pump_mid_frame = repeated_boundary;
+                 pump_host_input();
+                 pump_mid_frame = false;
+@@ -5592,7 +5926,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                     host_quit = true;
+                 if (phase_active) fp_t4 = FramePhaseRing::now_ns();
+                 dispatches_since_pump = 0;
+-                const uint64_t banked_frames = frame - last_presented_frame;
+                 last_presented_frame = frame;
+                 if (present_frame) {
+                     ++frames_presented;
+@@ -5603,7 +5936,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+                     // Normal play presents/paces every frame. Fast-forward
+                     // runs N guest frames per one paced host presentation,
+                     // making its selected multiplier independent of monitor Hz.
+-                    if (pacer) pacer->wait_for_next_frame(banked_frames);
+                 }
+                 if (phase_active) {
+                     frame_phase.record(frame, fp_tp, fp_t0, fp_t1, fp_t2, fp_t3,
+diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
+index f07bea0..e63d22e 100644
+--- a/src/runtime/runtime.h
++++ b/src/runtime/runtime.h
+@@ -39,6 +39,56 @@ class HostOverlay;       // host_overlay.h
+ // per emulated frame. The shared runtime owns the wider surface; the game owns
+ // the decision about whether the current scene has authentic margin content.
+ // Keeping this view deliberately small avoids exposing mutable bus internals.
++// Runs the console at the fast-forward speed while true (set it every frame).
++void request_fast_forward(bool on);
++
++// GBA keys held on each input device, active-low like KEYINPUT: the keyboard
++// first, then every connected pad. A title that seats two players at one
++// screen installs a router to choose what KEYINPUT reads; without one all the
++// devices drive it together.
++struct HostDevices {
++    static constexpr int kMax = 5;
++    int count = 1;       // slots in use; an unplugged pad keeps its slot
++    int connected = 1;   // the keyboard and the pads that are plugged in
++    std::uint16_t keys[kMax] = {0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x3FF};
++};
++const HostDevices& host_devices();
++void set_key_router(std::uint16_t (*router)(const HostDevices& devices, std::uint16_t merged));
++
++// controls.ini for titles that draw their own controls screen. Actions are the
++// ten KEYINPUT bits, then rewind, fast_forward, camera_left, camera_right and
++// skip_dialogue.
++int controls_action_count();
++// Comma separated key names of an action, in the player's keyboard layout.
++const char* controls_keys(int action);
++// Comma separated SDL pad names, as written in controls.ini.
++const char* controls_pad(int action);
++// Waits for a key. Until it arrives the keyboard does not reach the game.
++void controls_capture(bool active);
++// 0 while waiting, -1 when cancelled with Escape, else the SDL scancode (once).
++int controls_captured();
++// Gives an action one key. An action that already had it takes the old one.
++void controls_set_key(int action, int scancode);
++// Keyboard of the shipped defaults. Both setters save controls.ini.
++void controls_reset_keys();
++
++// Display and sound choices of RunOptions::monitor_resolution titles, for a video screen
++// drawn by the game. Every setting is a list of choices numbered from 0.
++// Resolution and Monitor start with "automatic"; Mode is window, borderless
++// window, fullscreen; Volume goes in steps of 5 %; the rest are off, on.
++enum class VideoSetting { Resolution, Mode, Monitor, Fps, Crt, Scanlines, Lcd, Hdr, Volume, Surround };
++bool video_available();
++int video_choices(VideoSetting what);
++int video_get(VideoSetting what);
++// Takes effect on the next frame and is remembered in screen.ini.
++void video_set(VideoSetting what, int choice);
++// "1920 x 1080" or "1: monitor name"; empty for choices the game names itself.
++std::string video_label(VideoSetting what, int choice);
++// 0 the monitor has no HDR, 1 it is switched off in Windows, 2 ready.
++int video_hdr_state();
++// Closes the program as if its window had been closed. For an exit entry drawn by the game.
++void request_quit();
++
+ struct ExtendedViewFrameInfo {
+     std::uint64_t frame_count = 0;
+     std::uint32_t view_width = 240;
+@@ -49,6 +99,15 @@ struct ExtendedViewFrameInfo {
+     std::uint32_t extra_bottom = 0;
+     const std::uint8_t* io = nullptr;
+     std::size_t io_size = 0;
++    // Read-only video memory: 96 KiB VRAM, 1 KiB OAM, 1 KiB palette.
++    const std::uint8_t* vram = nullptr;
++    const std::uint8_t* oam = nullptr;
++    const std::uint8_t* pal = nullptr;
++    // Writable IWRAM, for titles that drive their own guest state (camera).
++    std::uint8_t* iwram = nullptr;
++    // Held host-only actions of controls.ini: bit 0 camera_left, 1 camera_right,
++    // 2 skip_dialogue.
++    std::uint32_t host_actions = 0;
+     // Changes on restoration, not on multiplayer instance switches.
+     std::uint64_t state_epoch = 0;
+ };
+@@ -106,6 +165,14 @@ struct RunOptions {
+     // Read-only title authorization for finer affine presentation. Null keeps
+     // internal resolution at 1x and rejects unsupported enhancement requests.
+     bool (*high_resolution_affine_provider)(int bg, int screen_y) = nullptr;
++    // Remember display choices in screen.ini, start borderless at the monitor's
++    // resolution, and offer rendering sizes up to that monitor in the menu.
++    // Needs high_resolution_affine_provider. Explicit CLI flags still win.
++    bool monitor_resolution = false;
++    // Contents of controls.ini for titles with their own key and pad layout.
++    // The file is created from this text and the player may edit it; it lists
++    // several keys and pad inputs per action. Null keeps keybinds.ini/input.ini.
++    const char* controls_file = nullptr;
+ 
+     // Extended horizontal view is a game-owned enhancement capability, not a
+     // generic emulator toggle. Values above the native 240 are the opt-in;
+diff --git a/src/runtime/runtime_arm_default_aborts.cpp b/src/runtime/runtime_arm_default_aborts.cpp
+index 1457136..050527e 100644
+--- a/src/runtime/runtime_arm_default_aborts.cpp
++++ b/src/runtime/runtime_arm_default_aborts.cpp
+@@ -931,6 +931,14 @@ extern "C" int runtime_bridge_interpret(uint32_t entry_pc, bool entry_thumb,
+ 
+         if (!irq_cont && (cpu.R[15] & ~1u) == stop_pc) break;
+ 
++        // Without a BIOS image the firmware is serviced natively: its IRQ
++        // return (0x138) and wait/halt resumes have no code to interpret.
++        // Hand the PC back so the dispatcher runs the service.
++        if (bus->native_bios() && cpu.R[15] < 0x00004000u &&
++            (irq_cont || top_level)) {
++            break;
++        }
++
+         // Return into an outer frame (see entry_floor above). Only a transfer
+         // that is neither a call nor the return of a call opened inside this
+         // subtree can be such a return.
+diff --git a/src/runtime/screen_filter_shader.h b/src/runtime/screen_filter_shader.h
+new file mode 100644
+index 0000000..52cf227
+--- /dev/null
++++ b/src/runtime/screen_filter_shader.h
+@@ -0,0 +1,77 @@
++#pragma once
++// Optional display looks, drawn while the finished picture is copied to the
++// window. `look` = CRT, scanline strength, LCD; `area` = destination in window
++// pixels (y up); `crop` = part of the texture shown; `view` = console pixels.
++namespace gbarecomp {
++constexpr const char* screen_filter_source = R"GLSL(
++uniform sampler2D picture;
++uniform vec4 area;
++uniform vec4 crop;
++uniform vec4 view;
++uniform vec4 look;
++vec3 load(vec2 p) {
++    vec3 c=texture(picture,crop.xy+clamp(p,vec2(0.0005),vec2(0.9995))*crop.zw).rgb;
++    return pow(c,vec3(2.2));
++}
++void main() {
++    vec2 p=(gl_FragCoord.xy-area.xy)/area.zw;
++    p.y=1.0-p.y;
++    vec2 cells=view.xy;
++    float zoom=area.w/cells.y;            // window pixels per console pixel
++    float edge=1.0;
++    vec3 c;
++    if(look.x>0.0) {
++        // Slightly bulged glass with rounded corners.
++        vec2 q=p*2.0-1.0;
++        q*=1.0+q.yx*q.yx*vec2(0.016,0.028);
++        vec2 corner=max(abs(q)-vec2(0.955,0.925),0.0)/vec2(0.045,0.075);
++        float r=length(corner);
++        edge=1.0-smoothstep(0.94,1.0,r);
++        p=q*0.5+0.5;
++        // The beam blurs sideways; bright areas bleed into their surroundings.
++        float dx=0.30/cells.x;
++        c=load(p)*0.40+(load(p+vec2(dx,0.0))+load(p-vec2(dx,0.0)))*0.22
++            +(load(p+vec2(dx*2.0,0.0))+load(p-vec2(dx*2.0,0.0)))*0.08;
++        vec2 g=1.6/cells;
++        vec3 glow=load(p+g)+load(p-g)+load(p+vec2(g.x,-g.y))+load(p+vec2(-g.x,g.y))
++            +load(p+vec2(g.x*2.0,0.0))+load(p-vec2(g.x*2.0,0.0))
++            +load(p+vec2(0.0,g.y*2.0))+load(p-vec2(0.0,g.y*2.0));
++        c+=glow*0.125*0.16;
++    } else if(look.z>0.0) {
++        // One flat colour per LCD cell.
++        vec2 base=floor(p*cells)+0.5;
++        c=(load((base+vec2(0.25,0.25))/cells)+load((base+vec2(-0.25,0.25))/cells)
++          +load((base+vec2(0.25,-0.25))/cells)+load((base-vec2(0.25,0.25))/cells))*0.25;
++    } else c=load(p);
++    if(look.y>0.0) {
++        // Bright lines are wider than dark ones, as on a real tube.
++        float d=abs(fract(p.y*cells.y)-0.5)*2.0;
++        float bright=max(c.r,max(c.g,c.b));
++        float width=mix(0.62,0.92,sqrt(bright));
++        float beam=exp(-pow(d/width,4.0)*1.6);
++        float amount=look.y*clamp((zoom-1.0)*0.6,0.0,1.0);
++        c*=mix(1.0,beam*1.22,amount);
++    }
++    if(look.x>0.0) {
++        // Vertical red, green and blue phosphor stripes, whole window pixels.
++        float step=max(1.0,floor(area.w/900.0));
++        float n=mod(floor(gl_FragCoord.x/step),3.0);
++        vec3 stripe=n<0.5?vec3(1.0,0.0,0.0):n<1.5?vec3(0.0,1.0,0.0):vec3(0.0,0.0,1.0);
++        c*=mix(vec3(0.80),vec3(1.62),stripe);
++        vec2 v=p*(1.0-p);
++        c*=mix(0.72,1.0,clamp(pow(v.x*v.y*18.0,0.28),0.0,1.0));
++        c*=edge;
++    } else if(look.z>0.0) {
++        vec2 f=fract(p*cells);
++        vec2 d=abs(f-0.5)*2.0;
++        float soft=clamp(2.0/zoom,0.05,0.6);
++        float amount=clamp((zoom-1.5)*0.5,0.0,1.0);
++        float gap=(1.0-smoothstep(1.0-soft*1.15,1.0,d.x)*0.55)*(1.0-smoothstep(1.0-soft*1.15,1.0,d.y)*0.70);
++        vec3 sub=vec3(1.0-smoothstep(0.10,0.62,abs(f.x-0.17)),1.0-smoothstep(0.10,0.62,abs(f.x-0.50)),
++                      1.0-smoothstep(0.10,0.62,abs(f.x-0.83)));
++        c*=mix(vec3(1.0),gap*mix(vec3(0.86),vec3(1.22),sub)*1.16,amount);
++    }
++    result=vec4(pow(clamp(c,0.0,1.0),vec3(1.0/2.2)),1.0);
++}
++)GLSL";
++}
+diff --git a/src/runtime/surround_output.h b/src/runtime/surround_output.h
+new file mode 100644
+index 0000000..68445bb
+--- /dev/null
++++ b/src/runtime/surround_output.h
+@@ -0,0 +1,74 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++namespace gbarecomp {
++// Spreads a stereo mix around the listener. With 6 or 8 channels it feeds real
++// surround speakers; with 2 it widens the picture for speakers or headphones.
++// Plain stereo never passes through here.
++class SurroundOutput {
++public:
++    void reset(double rate, int channels) {
++        rate_ = std::max(rate, 8000.0);
++        channels_ = channels;
++        for (int s = 0; s < 2; ++s) {
++            all_[s].assign(size(s ? 0.0079 : 0.0053), 0.0f);
++            late_[s].assign(size(s ? 0.0170 : 0.0110), 0.0f);
++            all_at_[s] = late_at_[s] = 0;
++            soft_[s] = 0.0f;
++        }
++        low_ = 0.0f;
++        soft_k_ = pole(6000.0);
++        low_k_ = pole(110.0);
++    }
++    // SDL order: FL FR (FC LFE BL BR (SL SR)).
++    void process(const std::int16_t* in, std::size_t frames, std::int16_t* out) {
++        for (std::size_t i = 0; i < frames; ++i, in += 2, out += channels_) {
++            const float left = in[0], right = in[1], mid = (left + right) * 0.5f, side = (left - right) * 0.5f;
++            const float around[2] = {ambience(0, mid, side), ambience(1, mid, -side)};
++            if (channels_ < 6) {
++                put(out[0], 0.82f * (mid + 1.45f * side + 0.75f * around[0]));
++                put(out[1], 0.82f * (mid - 1.45f * side + 0.75f * around[1]));
++                continue;
++            }
++            low_ += low_k_ * (mid - low_);
++            put(out[0], 0.85f * left);
++            put(out[1], 0.85f * right);
++            put(out[2], 0.45f * mid);
++            put(out[3], 0.50f * low_);
++            const float back = channels_ >= 8 ? 0.6f : 0.85f;
++            put(out[4], back * around[0]);
++            put(out[5], back * around[1]);
++            if (channels_ >= 8) { put(out[6], 0.7f * around[0]); put(out[7], 0.7f * around[1]); }
++        }
++    }
++
++private:
++    std::size_t size(double seconds) const { return std::max<std::size_t>(1, std::size_t(seconds * rate_)); }
++    float pole(double hz) const { return float(1.0 - std::exp(-6.283185307179586 * hz / rate_)); }
++    static void put(std::int16_t& out, float v) { out = std::int16_t(std::lround(std::clamp(v, -32768.0f, 32767.0f))); }
++    // Delayed, softened copy whose phase differs on each side, so sounds in the
++    // middle also open up instead of only getting louder.
++    float ambience(int s, float mid, float side) {
++        float& slot = all_[s][all_at_[s]];
++        const float x = 0.6f * mid + side, y = slot - 0.6f * x;
++        slot = x + 0.6f * y;
++        if (++all_at_[s] == all_[s].size()) all_at_[s] = 0;
++        float& old = late_[s][late_at_[s]];
++        const float delayed = old;
++        old = y;
++        if (++late_at_[s] == late_[s].size()) late_at_[s] = 0;
++        soft_[s] += soft_k_ * (delayed - soft_[s]);
++        return soft_[s];
++    }
++    double rate_ = 48000.0;
++    int channels_ = 2;
++    std::array<std::vector<float>, 2> all_, late_;
++    std::array<std::size_t, 2> all_at_{}, late_at_{};
++    std::array<float, 2> soft_{};
++    float low_ = 0.0f, soft_k_ = 0.0f, low_k_ = 0.0f;
++};
++}

@@ -1,0 +1,875 @@
+# Sonic Battle (USA, Rev. 0) - configuracion para gbarecomp.
+# No contiene datos del juego: solo identidad y limites del codigo.
+[game]
+name = "Sonic Battle"
+short_name = "sonic_battle"
+
+[program]
+name = "Sonic Battle (USA Rev 0)"
+id = "sonic_battle_usa"
+load_address = 0x08000000
+size = 0x01000000
+entry_pc = 0x08000000
+# El codigo principal termina en 0x0804B718; despues hay graficos y datos.
+aot_scan_start = 0x080000C0
+aot_scan_end = 0x0804B718
+static_resume_all = true
+
+[identity]
+sha1 = "8cf4fbbe73f6b1907ab9997caab4c4e7d9708937"
+
+[rom]
+sha1 = "8cf4fbbe73f6b1907ab9997caab4c4e7d9708937"
+
+[bios]
+sha1 = "300c20df6731a33952ded8c436f7f186d25d3492"
+
+[save]
+# El tipo de guardado se detecta desde la ROM.
+path = "saves/sonic_battle_usa.sav"
+
+[video]
+view_width = 240
+resize_view = false
+
+# Tabla de fragmentos de 8 bytes (cargar constante y saltar a un final comun).
+# El juego calcula a cual saltar; el analisis automatico no puede verlos.
+
+[[extra_func]]
+addr = 0x0800CBA8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBB0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBB8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBC0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBC8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBD0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBD8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBE0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBE8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBF0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CBF8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC00
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC08
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC10
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC18
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC20
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC28
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC30
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC38
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC40
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC48
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC50
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC58
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC60
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC68
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC70
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC78
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC80
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC88
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC90
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CC98
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCA0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCA8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCB0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCB8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCC0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCC8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCD0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCD8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCE0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCE8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCF0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CCF8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD00
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD08
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD10
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD18
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD20
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD28
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD30
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD38
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD40
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD48
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD50
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD58
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD60
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD68
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD70
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD78
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD80
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD88
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD90
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CD98
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDA0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDA8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDB0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDB8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDC0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDC8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDD0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDD8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDE0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDE8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDF0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CDF8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE00
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE08
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE10
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE18
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE20
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE28
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE30
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE38
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE40
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE48
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE50
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE58
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE60
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE68
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE70
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE78
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE80
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE88
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE90
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CE98
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CEA0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800CEA8
+mode = "thumb"
+
+# Puntos donde interviene src/escenario.cpp (recorte 16:9, piezas exactas y giro).
+
+[[extra_func]]
+addr = 0x08011C7C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08011C7C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08011EE6
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08011EE6
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800729C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0800729C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08007342
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08007342
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800FD56
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0800FD56
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800673C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0800673C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08016684
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08016684
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08017F00
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08017F00
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080176E4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080176E4
+mode = "thumb"
+
+# Pantalla de opciones: src/opciones.cpp (Controles e idioma al instante).
+
+[[extra_func]]
+addr = 0x08037D44
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08037D44
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080380E4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080380E4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080380F4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080380F4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080381A8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080381A8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08038448
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08038448
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080387DC
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080387DC
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08038724
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08038724
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803878C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803878C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080375D8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080375D8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08038918
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08038918
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08038A20
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08038A20
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0801F9D8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0801F9D8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08046BC4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08046BC4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0801FDA0
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0801FDA0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0802DF68
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0802DF68
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803E1B0
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803E1B0
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0802A34C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0802A34C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0802A3F4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0802A3F4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08029D74
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08029D74
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0802047C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0802047C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08004382
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08004382
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800290C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0800290C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080204B8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080204B8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080159AC
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080159AC
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08020440
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08020440
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08037148
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08037148
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08019D02
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08019D02
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803B82C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803B82C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803A4BC
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803A4BC
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803A9DC
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803A9DC
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803A0F8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803A0F8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803A3B8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0803A3B8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0803A3EE
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080284B4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080284B4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08031E68
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08031E68
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080006EC
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080006EC
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08039E20
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08039E20
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080177B8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080177B8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0801A8B4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0801A8B4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0801B394
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0801B394
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0801BAB2
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0801BAB2
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08012B98
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08012B98
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08006924
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08006924
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080182E4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080182E4
+mode = "thumb"
+
+
+
+[[extra_func]]
+addr = 0x08017F6C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08017F6C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x080290E8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080290E8
+mode = "thumb"
+
+# Guardar la partida: una recien creada toma el idioma del instalador (src/opciones.cpp).
+[[extra_func]]
+addr = 0x080217D0
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x080217D0
+mode = "thumb"

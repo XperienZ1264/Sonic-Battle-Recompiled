@@ -1,0 +1,24 @@
+# Nada del juego ni nada generado a partir de el.
+*.gba
+*.agb
+*.bin
+*.sav
+*.exe
+*.dll
+*.zip
+/*.png
+juego/
+publicar/
+build*/
+generated/
+gbarecomp/
+recomp-ui/
+deps/
+logs/
+__pycache__/
+# Rutas de este PC.
+Jugar*.cmd
+# Dibujos de terceros sin permiso para redistribuirlos.
+src/supersonic_datos.h
+supersonic.dat
+*.gif

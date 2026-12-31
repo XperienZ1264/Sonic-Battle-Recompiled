@@ -1,0 +1,57 @@
+# Mine Hunt (minijuego de Sonic Battle): programa aparte que corre desde EWRAM.
+# No contiene datos del juego: solo identidad y limites del codigo.
+[program]
+name = "Mine Hunt"
+id = "sonic_battle_mine_hunt"
+load_address = 0x02000000
+size = 0x29C0C
+entry_pc = 0x02000000
+aot_scan_start = 0x02000000
+aot_scan_end = 0x02007600
+static_resume_all = true
+
+[identity]
+sha1 = "71eb016d5aec98653fcfb82664fbf6275f57ae45"
+
+# El manejador de interrupciones se copia a IWRAM al arrancar y se ejecuta desde alli.
+[[code_copy]]
+runtime_start = 0x03000FA8
+source_start  = 0x02000200
+size          = 0x00000100
+name          = "irq_iwram"
+
+[[extra_func]]
+addr = 0x03000FA8
+mode = "arm"
+
+[[extra_func]]
+addr = 0x02000470
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x02000470
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x020005E8
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x020005E8
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0200053C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0200053C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0200166C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0200166C
+mode = "thumb"
