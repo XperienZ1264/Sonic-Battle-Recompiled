@@ -1,4 +1,4 @@
-SONIC BATTLE RECOMPILED 1.0.0
+SONIC BATTLE RECOMPILED 1.1.0
 Port de PC no oficial de Sonic Battle (Game Boy Advance)
 
 INSTALAR
@@ -15,6 +15,9 @@ tu PC. La carpeta instalada sí contiene el juego: es para tu uso y no se puede 
 
 Windows puede avisar de que no conoce el programa, porque no está firmado.
 
+ACTUALIZAR DESDE LA 1.0.0
+Instala en la misma carpeta, con el juego cerrado. Tus partidas y ajustes se conservan.
+
 REQUISITOS
 Windows 10 u 11 de 64 bits, tarjeta gráfica con Direct3D 11, 8 GB de memoria y 1,2 GB libres
 al instalar.
@@ -24,6 +27,10 @@ Abre SonicBattle.exe en la carpeta instalada. Funciona con teclado y con mandos.
 Moverse: WASD o flechas. Saltar: K. Atacar: J. Especial: L. Cubrirse: I. Pausa: Enter.
 Las teclas, el vídeo y el sonido se cambian en Opciones. Esc abre el menú del port.
 Tus partidas están en "saves".
+
+CONTRA UN TELÉFONO
+Los dos en la misma red Wi-Fi. En el PC elige CONTRA CELULAR y en el teléfono, con la app de
+Android (beta 4), 2 JUGADORES. Se buscan solos. No funciona por Internet.
 
 SUPER SONIC (OPCIONAL)
 El instalador pregunta si lo quieres. Al activarlo descarga la hoja de Joe T.E. Si no puede,

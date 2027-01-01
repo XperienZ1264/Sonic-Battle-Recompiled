@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SonicBattlePC VERSION 1.0.0 LANGUAGES C CXX)
+project(SonicBattlePC VERSION 1.1.0 LANGUAGES C CXX)
 
 set(GAME_TOML "game.toml" CACHE STRING "Configuracion del cartucho")
 option(PRUEBA_TECNICA "Usar la mini ROM de prueba" OFF)
@@ -18,15 +18,18 @@ endif()
 
 gbarecomp_add_game(SonicBattlePC
     CONFIG "${GAME_TOML}" RUNTIME_CONFIG "game.toml"
-    SOURCES src/game_entry.cpp src/panoramico.cpp src/escenario.cpp src/opciones.cpp src/dialogos.cpp src/rotulos.cpp src/supersonic.cpp src/minijuego.cpp src/dos_jugadores.cpp DEFINITIONS ${_defs}
+    SOURCES src/game_entry.cpp src/panoramico.cpp src/escenario.cpp src/opciones.cpp src/dialogos.cpp src/rotulos.cpp src/supersonic.cpp src/minijuego.cpp src/dos_jugadores.cpp src/red.cpp DEFINITIONS ${_defs}
     MAX_FUNCTIONS 65536 WINDOW_TITLE "Sonic Battle Recompiled")
+# Las mismas cuentas en cualquier procesador (partidas entre dos aparatos).
+file(GLOB _port "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+set_source_files_properties(${_port} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 file(GLOB _traducido "${CMAKE_CURRENT_BINARY_DIR}/generated/SonicBattlePC/*.cpp")
 set_source_files_properties(${_traducido} PROPERTIES COMPILE_OPTIONS "${OPT_TRADUCIDO}")
 
 # Salida HDR de Windows (Direct3D 11 y DirectComposition).
 if(WIN32)
     target_sources(gbarecomp_runtime PRIVATE "${CMAKE_SOURCE_DIR}/gbarecomp/src/runtime/hdr_output.cpp")
-    target_link_libraries(gbarecomp_runtime PUBLIC d3d11 dxgi dcomp)
+    target_link_libraries(gbarecomp_runtime PUBLIC d3d11 dxgi dcomp ws2_32 iphlpapi)
 endif()
 
 # Mine Hunt es un programa aparte dentro de la ROM: se extrae y se traduce como el principal.

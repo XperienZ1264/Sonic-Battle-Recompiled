@@ -64,9 +64,9 @@ $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $applied = $LASTEXITCODE -eq 0; $ErrorActionPreference = $old
 if (-not $applied) {
     # Una version anterior del parche impediria aplicar esta: se guarda y se parte del original.
-    & git -C "$Base\gbarecomp" diff "--output=$Base\logs\motor-anterior.patch" -- src
-    Run gbarecomp git @('-C',"$Base\gbarecomp",'checkout','-q','--','src')
-    foreach ($f in 'hdr_output.cpp','hdr_output.h','screen_filter_shader.h','surround_output.h') {
+    & git -C "$Base\gbarecomp" diff "--output=$Base\logs\motor-anterior.patch" -- src CMakeLists.txt
+    Run gbarecomp git @('-C',"$Base\gbarecomp",'checkout','-q','--','src','CMakeLists.txt')
+    foreach ($f in 'hdr_output.cpp','hdr_output.h','screen_filter_shader.h','surround_output.h','lockstep.cpp','lockstep.h') {
         Remove-Item "$Base\gbarecomp\src\runtime\$f" -Force -ErrorAction SilentlyContinue
     }
     Run gbarecomp git @('-C',"$Base\gbarecomp",'apply','--ignore-whitespace',$patch)
@@ -94,7 +94,7 @@ if (-not (Test-Path $gen)) {
 if (-not $Rom) { Write-Host "Herramientas listas en $Base. Falta tu ROM: usa -Rom y -Bios."; return }
 
 Write-Host '4/4 Juego'
-foreach ($f in 'CMakeLists.txt','game.toml','minijuego.toml','src\minijuego.cpp','src\minijuego.h','src\minijuego.py','src\game_entry.cpp','src\panoramico.cpp','src\panoramico.h','src\escenario.cpp','src\escenario.h','src\opciones.cpp','src\opciones.h','src\dialogos.cpp','src\dialogos.h','src\rotulos.cpp','src\rotulos.h','src\dos_jugadores.cpp','src\dos_jugadores.h','src\supersonic.cpp','src\supersonic.h','src\supersonic_efectos.h') { Copy-Item "$PSScriptRoot\$f" "$Base\$f" -Force }
+foreach ($f in 'CMakeLists.txt','game.toml','minijuego.toml','src\minijuego.cpp','src\minijuego.h','src\minijuego.py','src\game_entry.cpp','src\panoramico.cpp','src\panoramico.h','src\escenario.cpp','src\escenario.h','src\opciones.cpp','src\opciones.h','src\dialogos.cpp','src\dialogos.h','src\rotulos.cpp','src\rotulos.h','src\dos_jugadores.cpp','src\dos_jugadores.h','src\red.cpp','src\red.h','src\trigono.h','src\supersonic.cpp','src\supersonic.h','src\supersonic_efectos.h') { Copy-Item "$PSScriptRoot\$f" "$Base\$f" -Force }
 $out = if ($Prueba) { 'build-prueba' } else { 'build' }
 $cfg = @('-S',$b,'-B',"$b/$out","-DGBARECOMP_ROM=$((Resolve-Path -LiteralPath $Rom).Path.Replace('\','/'))",
     "-DGBARECOMP_RECOMPILER=$($gen.Replace('\','/'))","-DGAME_TOML=$($Toml.Replace('\','/'))",

@@ -1,4 +1,5 @@
 #include "game_entry.h"
+#include "red.h"
 #include "panoramico.h"
 
 namespace {
@@ -60,6 +61,7 @@ skip_dialogue = y
 )INI";
 
 void configure(gbarecomp::RunOptions& options, bool) {
+    red_al_terminar();
     options.builtin_game_name = kName;
     options.builtin_rom_sha1 = GAME_ROM_SHA1;
     // Experimental: arranca con los servicios nativos del motor, sin archivo de BIOS.

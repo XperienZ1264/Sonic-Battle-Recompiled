@@ -3,6 +3,7 @@
 // cuenta sin redondear, con pasos intermedios, y se entrega a la GPU. Tambien se amplia el recorte lateral al ancho 16:9 y se maneja con el
 // stick derecho el giro que el juego ya hace alrededor del personaje.
 #include "escenario.h"
+#include "trigono.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 
 #include "gba_ppu.h"
 #include "mod_function_hooks.h"
+#include "dos_jugadores.h"
 #include "rotulos.h"
 #include "runtime_arm.h"
 
@@ -42,7 +44,7 @@ struct Camara {
     }
     void preparar() {
         const double a = ang * 3.14159265358979323846 / 4096;
-        c = std::cos(a); s = std::sin(a); alto = z * 42 / 512;
+        c = trigono::coseno(a); s = trigono::seno(a); alto = z * 42 / 512;
     }
     bool vale() const { return z > 0 && t > 0; }
     void proyectar(double px, double py, double* sx, double* sy) const {
@@ -364,7 +366,7 @@ int espera = 0;
 // Orientacion de cada jugador, que el juego sigue con suavidad: 0, 180, 90 y 270.
 int orientacion(u32, int, ArmCpuState* cpu) {
     const u32 jugador = cpu->R[0] & 0xFF;
-    if (!ram || !pedido || jugador > 3) return 0;
+    if (!ram || !pedido || jugador > 3 || dos_jugadores_camaras()) return 0;
     constexpr int vuelta[4] = {0, 2, 1, 3};
     u8& lado = ram[0x1C40 + jugador * 0xFC + 0x9F];
     if (lado < 4) lado = u8(vuelta[(vuelta[lado] + pedido) & 3]);

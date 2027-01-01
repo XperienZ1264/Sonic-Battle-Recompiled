@@ -3,6 +3,8 @@
 // Tails, y solo aparece cuando la partida tiene la marca que deja la escena final de la historia.
 // La ROM no se toca: poses y guiones se escriben en memoria de trabajo que el combate no usa.
 #include "supersonic.h"
+#include "trigono.h"
+#include <cstdlib>
 #include "dos_jugadores.h"
 
 #include <algorithm>
@@ -55,7 +57,7 @@ const Dibujos& dibujos() {
     static const Dibujos d = [] {
         Dibujos r;
         std::vector<u8> v;
-        if (std::FILE* f = std::fopen("supersonic.dat", "rb")) {
+        if (std::FILE* f = std::getenv("SIN_SUPER_SONIC") ? nullptr : std::fopen("supersonic.dat", "rb")) {
             v.resize(0x100000);
             v.resize(std::fread(v.data(), 1, v.size(), f));
             std::fclose(f);
@@ -83,7 +85,7 @@ std::vector<u8> retrato_original();
 u16 dorado(u16 c) {      // los azules pasan a oro con el mismo brillo; lo demas se queda igual
     const int r = c & 31, g = c >> 5 & 31, b = c >> 10 & 31;
     if (b <= r + 3 || b < 6) return c;
-    const float m = std::pow(std::min(1.f, float(b) / 31 * .85f + float(r + g) / 62 * .4f), .5f);
+    const float m = std::sqrt(std::min(1.f, float(b) / 31 * .85f + float(r + g) / 62 * .4f));
     return u16(int(31 * std::min(1.f, m * 1.08f)) | int(28 * m * m) << 5 | int(22 * std::max(0.f, m - .75f)) << 10);
 }
 // Poses, retrato (el de Sonic, que se pinta en dorado), icono y efectos.
@@ -274,7 +276,7 @@ void dorar(u32 j) {
     // El dorado late hacia el tono palido, como en Sonic Advance 3.
     static constexpr u16 palido[16] = {0, 0x7FFF, 0x6B5A, 0x56B5, 0x01DB, 0x4FFF, 0x3BFF, 0x2B7F, 0x1A7F,
                                        0x3BFF, 0x2EBF, 0x15DB, 0x319F, 0x18DF, 0x2B7F, 0x011F};
-    const float k = .3f - .3f * std::cos(float(reloj % 40) * 6.2831853f / 40);
+    const float k = .3f - .3f * float(trigono::coseno(float(reloj % 40) * 6.2831853f / 40));
     const bool destello = bus_read_u8(ficha(j) + 0x96);   // el juego esta tinendo al luchador
     for (int c = 1; c < 16; ++c) {
         u16 r = 0;

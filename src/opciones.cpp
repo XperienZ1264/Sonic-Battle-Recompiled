@@ -489,6 +489,7 @@ constexpr Ajuste kAjustes[] = {
       "Wie fein das Spiel gezeichnet wird.|Bei Ruckeln verringern.",
       "Detalle con que se dibuja el juego.|Bájala si va lento.",
       "Dettaglio con cui si disegna il gioco.|Abbassala se rallenta."}},
+#if !defined(__ANDROID__)   // el telefono no tiene ventanas ni monitores
     {VideoSetting::Mode,
      {"がめん", "Screen", "Écran", "Anzeige", "Pantalla", "Schermo"},
      {"ウィンドウか ぜんがめんかを えらびます。|Alt+Enter でも きりかえます。",
@@ -505,6 +506,7 @@ constexpr Ajuste kAjustes[] = {
       "Wo das Spiel erscheint. Automatisch:|dort, wo der Mauszeiger ist.",
       "Dónde se ve el juego. Automático es|el que tenga el puntero del ratón.",
       "Dove si vede il gioco. Automatico:|quello con il puntatore del mouse."}},
+#endif
     {VideoSetting::Fps,
      {"FPS ひょうじ", "Show FPS", "Afficher les FPS", "FPS anzeigen", "Mostrar FPS", "Mostra FPS"},
      {"1びょうに えがいた まいすう。|F10 でも きりかえます。",
@@ -536,15 +538,18 @@ constexpr Ajuste kAjustes[] = {
       "Comme l'écran d'une portable.|Pas en même temps que CRT.",
       "Wie der Schirm eines Handhelds.|Nicht zusammen mit CRT.",
       "Como la pantalla de una portátil.|No se combina con CRT.",
-      "Come lo schermo di una portatile.|Non si combina con CRT."}},
-    {VideoSetting::Hdr,
+      "Come lo schermo di una portatile.|Non si combina con CRT."}}
+#if !defined(__ANDROID__)
+    ,{VideoSetting::Hdr,
      {"HDR", "HDR", "HDR", "HDR", "HDR", "HDR"},
      {"あかるいところを より あかるくします。",
       "Brighter lights and livelier colours.",
       "Lumières et couleurs plus vives.",
       "Hellere Lichter, kräftigere Farben.",
       "Luces más brillantes y colores vivos.",
-      "Luci più intense e colori vivi."}}};
+      "Luci più intense e colori vivi."}}
+#endif
+};
 constexpr int kAjustesN = int(sizeof kAjustes / sizeof kAjustes[0]);
 enum Palabra { kAuto, kVentana, kSinBordes, kCompleta, kNo, kSi, kSinHdr, kHdrAyuda, kHdrWindows, kPalabras };
 constexpr const char* kPalabra[6][kPalabras] = {
@@ -1011,12 +1016,14 @@ int flechas(u32, int, ArmCpuState* cpu) {
 int titulos(u32, int, ArmCpuState* cpu) { return abierta ? volver(cpu) : 0; }
 // Idioma elegido en el instalador, que lo apunta en instalacion.json; -1 si no hay.
 int idioma_instalado() {
+    static constexpr const char* codigo[6] = {"ja", "en", "fr", "de", "es", "it"};
+    if (const char* l = std::getenv("LOCKSTEP_LANG"))   // conectado a otro aparato: el suyo
+        for (int i = 0; i < 6; ++i) if (std::string(l) == codigo[i]) return i;
     std::string s(512, '\0');
     std::FILE* f = std::fopen("instalacion.json", "rb");
     if (!f) return -1;
     s.resize(std::fread(s.data(), 1, s.size(), f));
     std::fclose(f);
-    static constexpr const char* codigo[6] = {"ja", "en", "fr", "de", "es", "it"};
     for (int i = 0; i < 6; ++i) if (s.find(std::string("\"idioma\": \"") + codigo[i] + '"') != std::string::npos) return i;
     return -1;
 }

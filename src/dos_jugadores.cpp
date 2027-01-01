@@ -15,6 +15,7 @@
 #include "mod_function_hooks.h"
 #include "runtime.h"
 #include "runtime_arm.h"
+#include "trigono.h"
 #include "rotulos.h"
 #include "supersonic.h"
 
@@ -274,7 +275,7 @@ int margen = 95;                  // pixeles utiles a cada lado del centro
 struct Separacion { double ancho, hondo; };
 Separacion separacion(const int (&p)[2][2]) {
     const double ang = con_signo(0x03001B08) * 3.14159265358979 / 4096, dx = p[1][0] - p[0][0], dy = p[1][1] - p[0][1];
-    return {std::abs(dx * std::cos(ang) - dy * std::sin(ang)), std::abs(dx * std::sin(ang) + dy * std::cos(ang))};
+    return {std::abs(dx * trigono::coseno(ang) - dy * trigono::seno(ang)), std::abs(dx * trigono::seno(ang) + dy * trigono::coseno(ang))};
 }
 
 // Quien se iria de la pantalla con la vista ya en su tope se queda donde estaba.
@@ -284,7 +285,7 @@ void sujetar() {
     int p[2][2];
     for (u32 j = 0; j < 2; ++j) for (u32 c = 0; c < 2; ++c) p[j][c] = con_signo(ficha(j) + c * 2);
     bool salto = !valen || caido(0) || caido(1);
-    for (int j = 0; j < 2; ++j) salto |= std::hypot(p[j][0] - antes[j][0], p[j][1] - antes[j][1]) > 600;
+    for (int j = 0; j < 2; ++j) salto |= (p[j][0] - antes[j][0]) * (p[j][0] - antes[j][0]) + (p[j][1] - antes[j][1]) * (p[j][1] - antes[j][1]) > 600 * 600;
     if (!salto) {
         const double tope_ancho = 2 * 8192 * (margen + 8) / kLejos, tope_hondo = 2 * 16384 * 40 / kLejos;
         for (int j = 0; j < 2; ++j) {
@@ -302,7 +303,96 @@ void sujetar() {
     valen = !caido(0) && !caido(1);
 }
 
+// Dos telefonos: cada uno con su camara. El juego ya lo sabe hacer, porque por cable cada consola tenia la
+// suya: guarda una orientacion por luchador, que es la que da sentido a sus direcciones, y esta rutina
+// coloca la vista del que se le pida. Las orientaciones son parte de la partida y cambian igual en los dos
+// telefonos; la vista es solo de cada uno.
+int giros[2] = {};
+bool separadas = false;   // ya hubo camaras distintas: la memoria de dibujo deja de ser igual
+
+// Huella que se compara entre los dos telefonos. Con camaras distintas solo cuenta la partida: los dos
+// luchadores, sin su sitio en la pantalla (0xC a 0xF) ni su dibujo (0xA0 a 0xA5), y el estado del juego.
+u32 huella_partida(const u8* iwram, const u8* ewram) {
+    u32 h = 2166136261u;
+    const auto suma = [&h](const u8* p, u32 n) { for (u32 i = 0; i + 4 <= n; i += 4) { u32 w; std::memcpy(&w, p + i, 4); h = (h ^ w) * 16777619u; h ^= h >> 15; } };
+    if (!separadas) { suma(iwram, 0x8000); suma(ewram, 0x40000); return h; }
+    for (u32 j = 0; j < 2; ++j) {
+        const u8* f = iwram + (ficha(j) & 0x7FFF);
+        suma(f, 0xC); suma(f + 0x10, 0x90); suma(f + 0xA8, kFicha - 0xA8);
+    }
+    suma(iwram + (kEstado & 0x7FFF), 4); suma(iwram + (kLocal & 0x7FFF), 4);
+    return h;
+}
+int camara_propia(u32, int, ArmCpuState* cpu) {
+    static bool otra_vez = false;
+    if (!dos_jugadores_camaras() || (cpu->R[0] & 0xFF) > 1) return 0;
+    if (otra_vez) { otra_vez = false; return 0; }
+    constexpr int vuelta[4] = {0, 2, 1, 3};   // 0, 180, 90 y 270 grados
+    for (u32 j = 0; j < 2; ++j) {
+        const u8 lado = bus_read_u8(ficha(j) + 0x9F);
+        if (giros[j] && lado < 4) bus_write_u8(ficha(j) + 0x9F, u8(vuelta[(vuelta[lado] + giros[j]) & 3]));
+        giros[j] = 0;
+    }
+    otra_vez = separadas = true;
+    cpu->R[0] = gbarecomp::host_devices().self == primero ? 0 : 1;   // el dueno de este telefono
+    cpu->R[15] = 0x0801A04C;
+    return 1;
+}
+// Hacia donde mira cada luchador (0 izquierda, 1 derecha) sale del cuadrante de la camara, pero tambien cuenta
+// para los golpes. La partida usa la orientacion de cada uno, igual en los dos telefonos, y solo mientras se
+// dibuja se cambia por lo que se ve desde la camara de este.
+int mia() { return gbarecomp::host_devices().self == primero ? 0 : 1; }
+template <int Donde> int cuadrante(u32 pc, int, ArmCpuState* cpu) {
+    if (!dos_jugadores_camaras()) return 0;
+    if constexpr (Donde == 0) cpu->R[0] = bus_read_u8(ficha(cpu->R[8] & 3) + 0x9F);        // ldrb r0, [r0]
+    else if constexpr (Donde == 1) cpu->R[0] = bus_read_u8(cpu->R[2] + 0x9F);
+    else cpu->R[1] = bus_read_u8(cpu->R[2] - 0x24 + 0x9F);                                  // ldrb r1, [r0]
+    cpu->R[15] = (pc & ~1u) + 2;
+    return 1;
+}
+bool cambiadas = false;
+u8 miran[2], ven[2] = {};
+int antes_de_dibujar(u32, int, ArmCpuState*) {
+    if (!dos_jugadores_camaras()) return 0;
+    const u32 yo = u32(mia());
+    const u8 vista = bus_read_u8(ficha(yo) + 0x9F);
+    for (u32 j = 0; j < 2; ++j) {
+        const u8 suya = bus_read_u8(ficha(j) + 0x9F), rumbo = bus_read_u8(ficha(j) + 0x24);   // rumbo: teclado numerico
+        miran[j] = bus_read_u8(ficha(j) + 0x10);
+        if (suya == vista) ven[j] = miran[j];
+        else if ((suya ^ vista) == 1) ven[j] = miran[j] ^ 1;   // de frente
+        else if (rumbo >= 1 && rumbo <= 9) {                   // de lado
+            const int x = (rumbo - 1) % 3 - 1, y = (rumbo - 1) / 3 - 1;
+            const int lado = vista == 0 ? x : vista == 1 ? -x : vista == 2 ? y : -y;
+            if (lado) ven[j] = lado > 0;
+        }
+        bus_write_u8(ficha(j) + 0x10, ven[j]);
+    }
+    cambiadas = true;
+    return 0;
+}
+int ya_dibujado(u32, int, ArmCpuState* cpu) {
+    const u32 j = cpu->R[8];
+    if (cambiadas && j < 2) bus_write_u8(ficha(j) + 0x10, miran[j]);
+    if (j >= 1) cambiadas = false;
+    return 0;
+}
+
+// Un toque gira un cuarto de vuelta; mantenerlo sigue girando.
+void pedir_giros() {
+    static u8 antes[2] = {};
+    static int espera[2] = {};
+    const auto& d = gbarecomp::host_devices();
+    for (int j = 0; j < 2; ++j) {
+        const u8 mando = d.camera[j == 0 ? primero : 1 - primero];
+        if (mando != antes[j]) { antes[j] = mando; espera[j] = 0; }
+        if (mando != 1 && mando != 2) continue;
+        if (espera[j] == 0) { giros[j] = mando == 2 ? 1 : -1; espera[j] = 26; } else --espera[j];
+    }
+}
+
 int foco(u32, int, ArmCpuState*) {
+    if (dos_jugadores_camaras()) return 0;   // cada uno sigue a su luchador
     if (!doble || bus_read_u32(kEstado) != kCombate) return 0;
     const u32 local = bus_read_u32(kLocal) & 1;
     // Las direcciones del mando dependen de la orientacion de cada uno: con una sola vista, la misma.
@@ -312,7 +402,7 @@ int foco(u32, int, ArmCpuState*) {
     const u32 a = vivo[0] || !vivo[1] ? 0 : 1, b = vivo[1] || !vivo[0] ? 1 : 0;
     const auto medio = [&](u32 campo) { return (con_signo(ficha(a) + campo) + con_signo(ficha(b) + campo)) / 2; };
     // Algo mas cerca del que esta al fondo, que si no lo tapan las barras de vida.
-    const double ang = con_signo(0x03001B08) * 3.14159265358979 / 4096, se = std::sin(ang), co = std::cos(ang);
+    const double ang = con_signo(0x03001B08) * 3.14159265358979 / 4096, se = trigono::seno(ang), co = trigono::coseno(ang);
     const double fondo = std::abs((con_signo(ficha(1)) - con_signo(ficha(0))) * se + (con_signo(ficha(1) + 2) - con_signo(ficha(0) + 2)) * co) * (a == b ? 0 : .12);
     bus_write_u16(0x03001374, u16(medio(0) - int(fondo * se)));
     bus_write_u16(0x03001B24, u16(medio(2) - int(fondo * co)));
@@ -321,7 +411,7 @@ int foco(u32, int, ArmCpuState*) {
 }
 // La vista se aleja lo justo para que quepan los dos.
 int distancia(u32, int, ArmCpuState* cpu) {
-    if (!doble || bus_read_u32(kEstado) != kCombate || (cpu->R[0] & 0xFFFF) != 0x200) return 0;
+    if (!doble || dos_jugadores_camaras() || bus_read_u32(kEstado) != kCombate || (cpu->R[0] & 0xFFFF) != 0x200) return 0;
     constexpr u32 kZoom = 0x03001B04;
     double meta = 0x200;
     if (!caido(0) && !caido(1)) {
@@ -337,6 +427,8 @@ int distancia(u32, int, ArmCpuState* cpu) {
 }  // namespace
 
 bool dos_jugadores() { return doble; }
+bool dos_jugadores_en_red() { static const bool si = std::getenv("LOCKSTEP") != nullptr; return si; }
+bool dos_jugadores_camaras() { return doble && dos_jugadores_en_red() && gbarecomp::host_devices().self >= 0; }
 bool dos_jugadores_hay_mandos() { return gbarecomp::host_devices().connected > 1; }
 void dos_jugadores_elegir(bool si) {
     doble = si;
@@ -361,6 +453,7 @@ void dos_jugadores_cuadro(const u8* iwram, int extra) {
     ram = iwram;
     if (!gba_mod_function_hook_enabled(id)) gba_mod_set_function_hook_enabled(id, 1);
     if (!doble || !ram) return;
+    if (dos_jugadores_camaras()) pedir_giros();
     // Fuera del combate el jugador local vuelve a ser siempre el primero.
     const u32 e = dato32(kEstado);
     if (e != kPanelInicio && e != kCombate && e != kPausa && e != kAPausa && e != kDePausa)
@@ -369,11 +462,19 @@ void dos_jugadores_cuadro(const u8* iwram, int extra) {
 
 void activar_dos_jugadores() {
     gbarecomp::set_key_router(repartir);
+    gbarecomp::set_lockstep_hash(huella_partida);
     gba_mod_register_function_entry_plugin(id, 0x080177B8, 1, botones);
     gba_mod_register_function_entry_plugin(id, 0x0801A8B4, 1, panel_inicio);
     gba_mod_register_function_entry_plugin(id, 0x0801B394, 1, turno);
     gba_mod_register_function_entry_plugin(id, 0x0801BAB2, 1, panel_caido);
     gba_mod_register_function_entry_plugin(id, 0x08012B98, 1, marcador);
+    gba_mod_register_function_entry_plugin(id, 0x0801A04C, 1, camara_propia);
+    gba_mod_register_function_entry_plugin(id, 0x08006FF4, 1, antes_de_dibujar);
+    gba_mod_register_function_entry_plugin(id, 0x08007344, 1, ya_dibujado);
+    gba_mod_register_function_entry_plugin(id, 0x08007384, 1, cuadrante<0>);
+    gba_mod_register_function_entry_plugin(id, 0x08006224, 1, cuadrante<1>);
+    gba_mod_register_function_entry_plugin(id, 0x0800629C, 1, cuadrante<1>);
+    gba_mod_register_function_entry_plugin(id, 0x08002FDE, 1, cuadrante<2>);
     gba_mod_register_function_entry_plugin(id, 0x08006924, 1, foco);
     gba_mod_register_function_entry_plugin(id, 0x08017F6C, 1, anadir);
     gba_mod_register_function_entry_plugin(id, 0x080290E8, 1, nombres);

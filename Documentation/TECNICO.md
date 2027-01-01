@@ -12,6 +12,8 @@ nos enganchamos; `parches\pantalla.patch` son los cambios al motor (pantalla, GP
 | `opciones.cpp` | Lista de Opciones, pantallas `Controles`, `Opciones de vídeo` y `Opciones de sonido`, y cambio de idioma al momento |
 | `rotulos.cpp` | Títulos dibujados en francés, alemán, español e italiano |
 | `dialogos.cpp` | Saltar conversaciones |
+| `dos_jugadores.cpp` | Dos jugadores en el mismo PC y cámara de cada uno en red |
+| `red.cpp` | Buscar al otro aparato, ponerse de acuerdo y volver a abrir el juego conectado |
 | `supersonic.cpp` | Super Sonic: selección, poses, ataques, daño y marcador |
 | `supersonic_efectos.h` | Dibujos propios de su cometa, anillo y destello (generado) |
 
@@ -70,6 +72,29 @@ Todo en `src/dos_jugadores.cpp`; el modo de la rueda y los rótulos están en `r
 - **Barra del 2:** `anadir` copia los sprites de la del 1 en espejo antes de que el juego los ordene (`0x08017F6C`). Usa las
   teselas `0x48`-`0x8F` y la paleta 2, que son de los luchadores 3 y 4. El cronómetro baja a la derecha.
 - **Pruebas:** la repetición de entrada (`GBARECOMP_INPUT_REPLAY`) admite una tercera columna con el segundo aparato.
+
+## Juego en red
+
+- **Idea:** los dos aparatos ejecutan el mismo juego desde el arranque y solo se mandan los botones (`lockstep.cpp`, en el parche
+  del motor; UDP 47617). Cada fotograma espera los de ambos, con 3 de margen (50 ms) que suben hasta 8 si la red llega tarde.
+- **Buscar (`red.cpp`):** cada aparato pregunta por difusión (UDP 47616) con un número al azar; llama por TCP 47615 el del número
+  menor. El PC lleva el 0 y nunca escucha, así que su cortafuegos no tiene que dejar entrar a nadie. Valen la partida, el
+  idioma y los ajustes de quien recibe la llamada. Se juega sobre `saves/red.sav`.
+- **`kSena`:** su número debe subir en las dos plataformas con cada cambio que afecte a la partida.
+- **Volver a abrir:** los dos deben empezar de cero. En Windows el juego se abre otra vez con `LOCKSTEP`, `LOCKSTEP_LANG` y
+  `SIN_SUPER_SONIC`; al cortarse, `de_vuelta()` avisa y abre el normal.
+- **Que no se separen:** seno y coseno propios (`trigono.h`), `-ffp-contract=off` y 16:9 obligatorio. Cada 30 fotogramas se compara
+  una huella; si difiere, se corta con un aviso.
+- **Cámara de cada uno:** cada luchador guarda su orientación (ficha `+0x9F`). El juego decidía hacia dónde mira cada uno con la
+  cámara, y eso cambia los golpes: en red la partida usa la orientación del luchador y la cámara propia solo al dibujar. La huella
+  (`huella_partida`) mira entonces solo la partida, no la memoria de dibujo.
+- **Pruebas en un PC:** `RED_PRUEBA="ip mía,ip del otro"` (por ejemplo `127.0.0.2,127.0.0.3`) hace que dos copias se busquen.
+
+## Android
+
+Usa el mismo código y el mismo motor. La app traduce la ROM y la compila en el teléfono con Clang 19, igual que el instalador de
+Windows. El programa gráfico del motor se divide en partes (`PART` en `native_gpu_shader.h`), porque entero no cabía en los
+registros de la GPU del teléfono e iba a 5 FPS. Windows usa las mismas partes y la imagen es la misma.
 
 ## Super Sonic
 - Entrenamiento: `entrenamiento()` añade la parada en las filas "Tú" (jugador 0) y "Rival" (jugador 3), y

@@ -4,6 +4,8 @@
 // memoria de video. Cada titulo se reconoce comparando esa memoria con el dibujo de la ROM, asi que
 // da igual quien lo cargue, y al cambiar de idioma se rehace al momento.
 #include "rotulos.h"
+#include "red.h"
+#include "trigono.h"
 #include "dos_jugadores.h"
 #include "supersonic.h"
 
@@ -161,7 +163,7 @@ void pintar(Lienzo& l, const char* texto, const Caja& caja, const Estilo& e) {
         // Baile fijo por posicion: siempre sale el mismo dibujo.
         const float giro = e.baile * (float((i * 7 + 3) % 5) - 2) * .02f, sube = e.baile * (float((i * 5 + 1) % 3) - 1) * .35f;
         const float cx = x + letra.ancho * ex / 2, cy = (caja.y0 + caja.y1) / 2 + sube, baja = s[i].tilde ? 2.9f : 0.f;
-        const float co = std::cos(giro), si = std::sin(giro);
+        const float co = float(trigono::coseno(giro)), si = float(trigono::seno(giro));
         for (int py = int(caja.y0) - 3; py < int(caja.y1) + 4; ++py)
             for (int px = int(x) - 3; px < int(x + letra.ancho * ex) + 4; ++px) {
                 if (px < 0 || py < 0 || px >= l.w || py >= l.h) continue;
@@ -530,7 +532,19 @@ int revisar(u32, int, ArmCpuState*) {
 // El juego solo cuenta hasta 6: el salto se anota al pulsar y se aplica cuando el rotulo anterior ya
 // se ha desvanecido.
 constexpr u32 kModo = 0x030052E0;
-constexpr int kRueda[9] = {0, 1, 8, 2, 3, 4, 5, 6, 7};
+// El 8 es el de dos mandos en un PC y el 9 busca otro aparato en la red: en el telefono es el unico de dos, y se
+// llama 2 JUGADORES. Ya conectados, la rueda es la misma en los dos.
+const std::vector<int>& rueda() {
+    static const std::vector<int> v = dos_jugadores_en_red() ? std::vector<int>{0, 1, 8, 2, 3, 4, 5, 6, 7}
+#if defined(_WIN32)
+        : std::vector<int>{0, 1, 8, 9, 2, 3, 4, 5, 6, 7};
+#elif defined(__ANDROID__)
+        : std::vector<int>{0, 1, 9, 2, 3, 4, 5, 6, 7};
+#else
+        : std::vector<int>{0, 1, 8, 2, 3, 4, 5, 6, 7};
+#endif
+    return v;
+}
 int g_destino = -1, g_cierre = 0, g_aviso = 0;
 
 // Los rotulos propios se pintan con el color del modo que les deja la gama, cambiando el relleno.
@@ -541,11 +555,54 @@ const Modo kDosJugadores = {{"2|PLAYERS", "2|JOUEURS", "2|SPIELER", "2|JUGADORES
                             {{1, 0x7F9A}, {2, 0x7F0E}, {3, 0x7E66}, {5, 0x5D43}, {7, 0x6DC4}}};
 const Modo kFaltaMando = {{"CONNECT A|GAMEPAD", "BRANCHEZ|UN PAD", "GAMEPAD|FEHLT", "CONECTA|UN MANDO", "COLLEGA|UN PAD"},
                           {{1, 0x7F9A}, {2, 0x7F0E}, {3, 0x7E66}, {5, 0x5D43}, {7, 0x6DC4}}};
+#if defined(__ANDROID__)
+const Modo kCelular = kDosJugadores;
+const Modo kBuscando = {{"FINDING|PLAYER", "RECHERCHE|JOUEUR", "SUCHE|SPIELER", "BUSCANDO|JUGADOR", "CERCO|GIOCATORE"}, 
+                        {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}};
+#else
+const Modo kCelular = {{"VS|PHONE", "CONTRE|MOBILE", "GEGEN|HANDY", "CONTRA|CELULAR", "CONTRO|TELEFONO"},
+                       {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}};
+const Modo kBuscando = {{"LOOKING|FOR PHONE", "RECHERCHE|MOBILE", "SUCHE|HANDY", "BUSCANDO|CELULAR", "CERCO IL|TELEFONO"},
+                        {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}};
+#endif
+// Mientras busca, el rotulo alterna con tres puntos que van saliendo; al encontrarlo lo dice antes de conectar.
+const Modo kPuntos[3] = {{{"FINDING|.", "RECHERCHE|.", "SUCHE|.", "BUSCANDO|.", "CERCO|."}, {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}},
+                          {{"FINDING|. .", "RECHERCHE|. .", "SUCHE|. .", "BUSCANDO|. .", "CERCO|. ."}, {{1, 0x6FFF}, {2, 0x4FF6}, {3, 0x33EE}, {5, 0x1A68}, {7, 0x26EA}}},
+                          {{"FINDING|. . .", "RECHERCHE|. . .", "SUCHE|. . .", "BUSCANDO|. . .", "CERCO|. . ."}, {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}}};
+const Modo kEncontrado = {{"PLAYER|FOUND", "JOUEUR|TROUVE", "SPIELER|GEFUNDEN", "JUGADOR|ENCONTRADO", "GIOCATORE|TROVATO"}, {{1, 0x6BFF}, {2, 0x2BFF}, {3, 0x1B3F}, {5, 0x0DD6}, {7, 0x0E59}}};
+const Modo kSinRed = {{"CONNECT|TO WI-FI", "ACTIVEZ|LE WI-FI", "WLAN|FEHLT", "CONECTA|EL WI-FI", "COLLEGA|IL WI-FI"},
+                      {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}};
+const Modo kOtraVersion = {{"OTHER|VERSION", "AUTRE|VERSION", "ANDERE|VERSION", "OTRA|VERSION", "ALTRA|VERSIONE"},
+                           {{1, 0x5BF8}, {2, 0x33CC}, {3, 0x2348}, {5, 0x15E4}, {7, 0x1A65}}};
 void pintar_propio(const Modo& modo);
 
 int elegir_modo(u32, int, ArmCpuState*) {
-    const u32 teclas = bus_read_u16(0x030048E4), modo = bus_read_u8(kModo);
-    if (g_aviso && --g_aviso == 0 && modo == 8) pintar_propio(kDosJugadores);
+    u32 teclas = bus_read_u16(0x030048E4);
+    const u32 modo = bus_read_u8(kModo);
+    if (g_aviso && --g_aviso == 0 && modo >= 8) pintar_propio(modo == 8 ? kDosJugadores : kCelular);
+    // Mientras busca otro aparato solo se puede cancelar (B) o pasar a otro modo.
+    if (const Red red = red_estado(); red != Red::Parada) {
+        static int cuenta = 0, hallado = 0;
+        if (red == Red::Lista) {
+            if (!hallado) { pintar_propio(kEncontrado); hallado = 60; }
+            else if (--hallado == 1) { hallado = 0; if (!g_cierre && red_entrar()) g_cierre = 1; else red_parar(); }
+            bus_write_u16(0x030048E4, 0);
+            return 0;
+        }
+        hallado = 0;
+        if (red == Red::OtraVersion || red == Red::SinRed) { red_parar(); pintar_propio(red == Red::SinRed ? kSinRed : kOtraVersion); g_aviso = 150; }
+        else if (teclas & 0x30) red_parar();
+        else if (teclas & 2) { red_parar(); pintar_propio(kCelular); }
+        else if (++cuenta % 20 == 0) { const int c = cuenta / 20 % 5; pintar_propio(c < 2 ? kBuscando : kPuntos[c - 2]); }
+        if (!(teclas & 0x30)) { bus_write_u16(0x030048E4, 0); return 0; }
+    }
+    // Entre dos telefonos solo hay un modo: los demas son de un jugador.
+    // La rueda va sola hasta el, y ahi se queda.
+    if (dos_jugadores_en_red()) {
+        static int paso = 0;
+        teclas = modo == 8 ? teclas & ~0x32u : ++paso % 20 == 0 ? 0x10u : 0u;
+        bus_write_u16(0x030048E4, u16(teclas));
+    }
     if (teclas & 1) {
         if (modo == 7 && !g_cierre) g_cierre = 45;                      // lo que tarda el fundido
         if (modo == 8 && !dos_jugadores_hay_mandos()) {
@@ -555,13 +612,21 @@ int elegir_modo(u32, int, ArmCpuState*) {
             bus_write_u16(0x030048E4, u16(teclas & ~1u));
             return 0;
         }
+        if (modo == 9) {
+            g_aviso = 0;
+            red_buscar(bus_read_u8(kIdioma));
+            pintar_propio(kBuscando);
+            bus_write_u16(0x030048E4, u16(teclas & ~1u));
+            return 0;
+        }
         dos_jugadores_elegir(modo == 8);
         if (modo == 8) bus_write_u8(kModo, 1);                          // sigue como BATALLA
         return 0;
     }
     if (!(teclas & 0x30)) return 0;
-    const int sitio = int(std::find(kRueda, kRueda + 9, int(modo)) - kRueda);
-    g_destino = sitio == 9 ? -1 : kRueda[(sitio + (teclas & 0x20 ? 8 : 1)) % 9];
+    const auto& v = rueda();
+    const std::size_t sitio = std::size_t(std::find(v.begin(), v.end(), int(modo)) - v.begin());
+    g_destino = sitio == v.size() ? -1 : v[(sitio + (teclas & 0x20 ? v.size() - 1 : 1)) % v.size()];
     g_aviso = 0;
     return 0;
 }
@@ -585,7 +650,7 @@ int pintar_modo(u32, int, ArmCpuState* cpu) {
     if (destino < 0) return 0;
     bus_write_u8(kModo, u8(destino));
     if (destino < 7) return 0;
-    pintar_propio(destino == 7 ? kSalir : kDosJugadores);
+    pintar_propio(destino == 7 ? kSalir : destino == 8 ? kDosJugadores : kCelular);
     // Se sigue tras las dos copias de la rutina, con su "push {r4-r6, lr}" ya hecho.
     cpu->R[13] -= 16;
     for (u32 r = 0; r < 3; ++r) bus_write_u32(cpu->R[13] + r * 4, cpu->R[4 + r]);

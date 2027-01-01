@@ -3,7 +3,7 @@
 
     python release/hacer_release.py <base> <salida> [carpeta de compilacion]
 """
-import hashlib, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
+import hashlib, os, re, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
 AQUI = Path(__file__).resolve().parent
@@ -11,9 +11,9 @@ RAIZ = AQUI.parent
 VERSION = re.search(r'Version = "([\d.]+)"', (AQUI / 'instalador/Instalador.cs').read_text(encoding='utf-8'))[1]
 CSC = 'C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 # Lo unico que entra en el repositorio y en el ZIP del codigo.
-PUBLICO = ['.gitignore', '.gitattributes', 'CMakeLists.txt', 'CREDITOS.md', 'LICENSE', 'README.md', 'game.toml', 'minijuego.toml', 'preparar.ps1',
+PUBLICO = ['.gitignore', '.gitattributes', 'CAMBIOS.md', 'CMakeLists.txt', 'CREDITOS.md', 'LICENSE', 'README.md', 'game.toml', 'minijuego.toml', 'preparar.ps1',
            'Documentation/LEEME.md', 'Documentation/TECNICO.md', 'Documentation/instalador.png', 'Documentation/logo.jpg', 'parches/pantalla.patch', 'prueba/crear_rom.py',
-           'release/README.md', 'release/hacer_kit.py', 'release/hacer_release.py', 'release/docs/*.txt', 'release/instalador/*.cs', 'release/instalador/supersonic.receta', 'src/*.cpp', 'src/*.h', 'src/*.py']
+           'release/README.md', 'release/hacer_kit.py', 'release/hacer_release.py', 'release/icono.ico', 'release/docs/*.txt', 'release/instalador/*.cs', 'release/instalador/supersonic.receta', 'src/*.cpp', 'src/*.h', 'src/*.py']
 VETADO = {'supersonic_datos.h', 'supersonic.dat', 'juego.gba', 'mine.bin'}
 VETADAS = {'.gba', '.agb', '.sav', '.bin', '.ss0', '.cfg', '.gif'}
 
@@ -46,33 +46,6 @@ def revisar(carpeta, rom=None):
                 sys.exit(f'{r} contiene datos de la ROM')
 
 
-def icono(destino):
-    """Un rombo partido por un rayo, en cuatro tamanos."""
-    fotos = []
-    for n in (16, 32, 48, 256):
-        filas = b''
-        for y in reversed(range(n)):
-            for x in range(n):
-                r = v = a = o = 0
-                for sy in (.17, .5, .83):
-                    for sx in (.17, .5, .83):
-                        px, py = (x + sx) / n * 2 - 1, (y + sy) / n * 2 - 1
-                        d = abs(px) + abs(py)
-                        if d > .98:
-                            continue
-                        raya = px + (.22 if py < -.02 else -.22) * (1 if abs(py) < .8 else .4) - py * -.35
-                        c = (20, 14, 34) if d > .84 else (255, 236, 150) if abs(raya) < .11 else (38, 176, 160) if raya < 0 else (150, 78, 214)
-                        r, v, a, o = r + c[0], v + c[1], a + c[2], o + 1
-                filas += bytes((a // o, v // o, r // o, o * 255 // 9)) if o else b'\0\0\0\0'
-        mascara = b'\0' * (((n + 31) // 32 * 4) * n)
-        fotos.append((n, struct.pack('<IiiHHIIiiII', 40, n, n * 2, 1, 32, 0, len(filas), 0, 0, 0, 0) + filas + mascara))
-    cabeza, en = struct.pack('<HHH', 0, 1, len(fotos)), 6 + 16 * len(fotos)
-    for n, d in fotos:
-        cabeza += struct.pack('<BBBBHHII', n % 256, n % 256, 0, 0, 1, 32, len(d), en)
-        en += len(d)
-    destino.write_bytes(cabeza + b''.join(d for _, d in fotos))
-
-
 def comprimir(carpeta, zip_, dentro):
     with zipfile.ZipFile(zip_, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for r in sorted(carpeta.rglob('*')):
@@ -91,8 +64,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='release-') as t:
         app = Path(t) / 'app'
         subprocess.run([sys.executable, AQUI / 'hacer_kit.py', base, obra, app / 'kit'], check=True)
-        icono(Path(t) / 'icono.ico')
-        subprocess.run([CSC, '/nologo', '/optimize', '/target:winexe', '/platform:x64', '/codepage:65001', f"/win32icon:{Path(t) / 'icono.ico'}",
+        subprocess.run([CSC, '/nologo', '/optimize', '/target:winexe', '/platform:x64', '/codepage:65001', f"/win32icon:{AQUI / 'icono.ico'}",
                         f"/resource:{AQUI / 'instalador/supersonic.receta'},supersonic.receta", f"/out:{app / 'SonicBattle.exe'}", *map(str, sorted((AQUI / 'instalador').glob('*.cs')))], check=True)
         for n in ('LEEME.txt', 'README.txt'):
             (app / n).write_text((AQUI / 'docs' / n).read_text(encoding='utf-8'), encoding='utf-8-sig', newline='\r\n')

@@ -873,3 +873,60 @@ mode = "thumb"
 [[mod_function_hook]]
 addr = 0x080217D0
 mode = "thumb"
+
+# Entre dos telefonos, la camara del dueno de cada uno (src/dos_jugadores.cpp).
+[[extra_func]]
+addr = 0x0801A04C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0801A04C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08006FF4
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08006FF4
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08007344
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08007344
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08007384
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08007384
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08006224
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08006224
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x0800629C
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x0800629C
+mode = "thumb"
+
+[[extra_func]]
+addr = 0x08002FDE
+mode = "thumb"
+
+[[mod_function_hook]]
+addr = 0x08002FDE
+mode = "thumb"

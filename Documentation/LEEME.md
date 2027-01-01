@@ -1,7 +1,7 @@
 # Sonic Battle Recompiled
 
 Convierte **tu propia copia** de Sonic Battle (GBA, USA Rev. 0) en un programa nativo de
-Windows con [gbarecomp](https://github.com/RetroPortingToolKit/gbarecomp).
+Windows, o de Android (beta), con [gbarecomp](https://github.com/RetroPortingToolKit/gbarecomp).
 
 - **Jugar:** abre `SonicBattle.exe` en la carpeta donde lo instalaste.
 - **Vídeo:** `Opciones` > `Opciones de vídeo`: resolución, ventana / sin bordes / pantalla completa,
@@ -46,7 +46,17 @@ Windows con [gbarecomp](https://github.com/RetroPortingToolKit/gbarecomp).
   - **Combate:** la vista sigue a los dos y se aleja si se separan. Al llegar al tope, nadie puede alejarse más. El
     jugador 2 tiene su barra a la derecha. La cámara la gira cualquiera de los dos.
   - **Pausa:** la abre cualquiera. Si se desconecta un mando, el combate se pausa solo.
-- **Sin cable ni red:** `Batalla` va directa a elegir personaje. En `Minijuegos`, los marcados `MULTI` necesitan otra
+- **Contra un teléfono (`CONTRA CELULAR`):** los dos en la misma red Wi-Fi (el PC también vale por cable al mismo router).
+  - **Conectar:** en el PC elige `CONTRA CELULAR` y en el teléfono `2 JUGADORES`. Se buscan solos; B cancela. Al encontrarse, el
+    juego se reinicia en los dos ya conectado: pulsen Start y elijan `2 JUGADORES`. El jugador 1 es quien pulsa A ahí.
+  - **Cada uno con su pantalla:** girar la cámara solo cambia la tuya. Siempre en 16:9 y sin avance rápido.
+  - **Partida e idioma:** se juega con una copia de la partida y con el idioma del teléfono. Lo que guardes en red no cambia tu
+    partida. Super Sonic solo sale si los dos lo tienen activado.
+  - **Versiones:** el PC 1.1.0 juega con la beta 4 de Android. Si dice `OTRA VERSION`, actualiza los dos.
+  - **Al salir uno:** el otro recibe un aviso y vuelve al juego normal. No funciona por Internet. Si hay varios buscando en la
+    misma red, se junta con el primero que aparece.
+- **Dos teléfonos:** los dos eligen `2 JUGADORES`. Sin router, uno puede compartir su zona Wi-Fi y el otro conectarse a ella.
+- **Sin cable:** `Batalla` va directa a elegir personaje. En `Minijuegos`, los marcados `MULTI` necesitan otra
   consola y no se abren.
 - **Mine Hunt** está traducido a los cinco idiomas europeos. Se sale con `SALIR`, con B en su título o con Start + Select en cualquier momento; vuelves a elegir modo.
 - **Salir del juego:** es el último modo de la rueda de `Elegir modo`, entre `Opciones` y `Modo historia`.
@@ -60,6 +70,9 @@ Windows con [gbarecomp](https://github.com/RetroPortingToolKit/gbarecomp).
   Compila en `%USERPROFILE%\SonicBattleRecompiled`; se cambia con `-Base` (usa una ruta corta).
 - **Panorámico 16:9:** activado de serie. `Esc` > `Display` > `View mode`: `16:9 fixed` o `Native`
   (el 3:2 original). No cambia las partidas.
+- **Android:** instala la APK, agrega la ROM y espera a que arme el juego. Los botones salen en la pantalla; las dos flechas
+  redondas, o deslizar el dedo de lado, giran la cámara. La partida se exporta e importa desde la pantalla de inicio y es la
+  misma que en PC. Desinstalar la app la borra.
 - **Cómo está hecho:** [TECNICO.md](TECNICO.md).
 - **Requisitos para recompilar:** MSYS2 con `clang64`, CMake, Git y Python 3.11+.
 

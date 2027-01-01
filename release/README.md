@@ -9,6 +9,7 @@
 - `instalador/` es el programa de Windows (C#, compilado con el `csc.exe` que trae Windows). `Pelea.cs` es la animación
   de la izquierda. `SonicBattle.exe --silencio <rom> <carpeta>` instala sin ventana y `--pagina <n> <imagen.png>` guarda
   una página como imagen.
+- `icono.ico` es el icono de `SonicBattle.exe`: un puño dentro de un anillo, arte propio del port.
 - Super Sonic: al activarlo, el instalador descarga en el PC del jugador la [hoja de Joe T.E.](https://sgxp.me/mfz/91) y la convierte (`Hoja.cs`).
   `supersonic.receta` solo tiene coordenadas; la hoja y `supersonic.dat` no se publican. En modo silencioso, el quinto
   dato es la hoja, `si` para descargarla o `no` para quitarlo: `--silencio <rom> <carpeta> <idioma> <hoja>`.

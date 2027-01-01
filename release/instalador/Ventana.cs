@@ -18,7 +18,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Sonic Battle Recompiled")]
 [assembly: AssemblyProduct("Sonic Battle Recompiled")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 enum Pagina { Idioma, Intro, Rom, Carpeta, Super, Obra, Hecho, Fallo }
 sealed class Boton { public string Texto; public RectangleF En; public bool Apagado, Marcado; public Action Pulsar; public float Luz; }

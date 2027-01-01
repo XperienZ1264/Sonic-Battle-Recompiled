@@ -40,7 +40,7 @@ static class Grupo
 
 public sealed class Instalador
 {
-    public const string Version = "1.0.0", Nombre = "Sonic Battle Recompiled", Exe = "SonicBattlePC.exe";
+    public const string Version = "1.1.0", Nombre = "Sonic Battle Recompiled", Exe = "SonicBattlePC.exe";
     const string RomSha1 = "8cf4fbbe73f6b1907ab9997caab4c4e7d9708937", MineSha1 = "71eb016d5aec98653fcfb82664fbf6275f57ae45";
     public const long Hacen = 1200000000L;
 

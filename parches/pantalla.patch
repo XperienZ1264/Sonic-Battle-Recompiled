@@ -1,3 +1,15 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 929915f..872d823 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -522,6 +522,7 @@ add_library(gbarecomp_runtime STATIC
+     # in mod-disabled games too (it is then simply never armed).
+     src/runtime/codebreaker.cpp
+     src/runtime/host_platform.cpp
++    src/runtime/lockstep.cpp
+     src/runtime/touch_input.cpp
+     src/runtime/mobile_platform.cpp
+     src/runtime/color_lut.cpp
 diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
 index c0d385d..33c8482 100644
 --- a/src/armv4t/runtime_arm.cpp
@@ -229,7 +241,7 @@ index ca57759..52b1cf7 100644
  // false for the named LLE selection (recompiled real BIOS for every service).
  bool bios_hle_build_default();
 diff --git a/src/runtime/hd_gpu_renderer.cpp b/src/runtime/hd_gpu_renderer.cpp
-index e4897f1..76fc92f 100644
+index e4897f1..4daa76b 100644
 --- a/src/runtime/hd_gpu_renderer.cpp
 +++ b/src/runtime/hd_gpu_renderer.cpp
 @@ -1,5 +1,6 @@
@@ -239,6 +251,15 @@ index e4897f1..76fc92f 100644
  #include <algorithm>
  #include <array>
  #include <climits>
+@@ -44,7 +45,7 @@ constexpr const char* shader_preamble =
+ constexpr const char* fragment_output = "layout(location=0) out vec4 result;\n";
+ #else
+ constexpr Uint32 gpu_target_format = SDL_PIXELFORMAT_ARGB8888;
+-constexpr const char* shader_preamble = "#version 130\n";
++constexpr const char* shader_preamble = "#version 130\n#extension GL_ARB_shader_bit_encoding : enable\n";
+ constexpr const char* fragment_output = "out vec4 result;\n";
+ #endif
+ #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
 @@ -211,6 +212,7 @@ void main() {
      X(void,UseProgram,(GLuint)) X(void,DeleteProgram,(GLuint)) \
      X(GLint,GetUniformLocation,(GLuint,const GLchar*)) \
@@ -247,24 +268,38 @@ index e4897f1..76fc92f 100644
      X(void,GenVertexArrays,(GLsizei,GLuint*)) X(void,DeleteVertexArrays,(GLsizei,const GLuint*)) \
      X(void,BindVertexArray,(GLuint)) X(void,BindBuffer,(GLenum,GLuint)) \
      X(void,DrawArrays,(GLenum,GLint,GLsizei))
-@@ -299,6 +301,8 @@ struct HdGpuRenderer::Impl {
+@@ -299,8 +301,11 @@ struct HdGpuRenderer::Impl {
      unsigned width{},height{},max_texture{};
      unsigned requested_w{},requested_h{};
      GLuint program{},vao{},textures[7]{};
 +    GLuint look_program{};
 +    bool look_failed=false;
  #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-     GLuint native_program{};
+-    GLuint native_program{};
++    GLuint native_programs[5]{};  // one per PART of the shader
++    SDL_Texture* native_parts[2]{};  // affine backgrounds and objects, at the output size
      GLuint native_grading_program{};
-@@ -329,6 +333,7 @@ struct HdGpuRenderer::Impl {
+     SDL_Texture* native_graded{};
+     SDL_Texture* native_windows{};
+@@ -329,14 +334,16 @@ struct HdGpuRenderer::Impl {
              gl.DeleteTextures(7,textures);
              if(vao)gl.DeleteVertexArrays(1,&vao);
              if(program)gl.DeleteProgram(program);
 +            if(look_program)gl.DeleteProgram(look_program);
  #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
-             if(native_program)gl.DeleteProgram(native_program);
+-            if(native_program)gl.DeleteProgram(native_program);
++            for(GLuint program:native_programs)if(program)gl.DeleteProgram(program);
              if(native_grading_program)gl.DeleteProgram(native_grading_program);
-@@ -612,7 +617,7 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+ #endif
+         }
+         if(output)SDL_DestroyTexture(output);
+ #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+         if(native_graded)SDL_DestroyTexture(native_graded);
++        for(auto* part:native_parts)if(part)SDL_DestroyTexture(part);
+         if(native_windows)SDL_DestroyTexture(native_windows);
+ #endif
+         if(frames)std::fprintf(stderr,"hd_gpu: frames=%llu surface_uploads=%llu\n",
+@@ -612,7 +619,7 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
                                           unsigned presentation_width, unsigned hud_background, unsigned hud_rows,
                                           unsigned camera_mask, const gba::GbaNativeDrawFrame* previous,
                                           const MarginScene* scene, unsigned previous_weight) {
@@ -273,7 +308,16 @@ index e4897f1..76fc92f 100644
      const unsigned scale=scale_override?scale_override:frame.scale();
      // An embedded display can widen an unmodified native raster when it
      // consumes the snapshot. This keeps resize events off the guest thread
-@@ -665,6 +670,8 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+@@ -657,7 +664,7 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+     std::array<const gba::GbaNativeDrawFrame::BackgroundSample*,4> last_samples{};
+     std::array<unsigned,4> last_line{};
+     std::array<unsigned,2> strip_line{};
+-    s.native_meta.assign(size_t(meta_width)*view_height*4,0);
++    s.native_meta.assign(size_t(meta_width)*(view_height+1)*4,0);  // and a last row for the exact transforms
+     // One camera for every scanline. A 512-wide text map is two
+     // hardware pages, not two rooms. Only empty columns separating
+     // disconnected scenery can shorten its horizontal extent.
+@@ -665,6 +672,8 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
      int world_x=0, world_y=0;
      unsigned world_mask=0;
      std::vector<bool> rows(view_height);
@@ -282,7 +326,7 @@ index e4897f1..76fc92f 100644
      std::array<uint8_t,gba::GbaDrawMemory::kVramBytes> validation_memory{};
      uint64_t sequence=0;
      auto valid_width=[&](const auto& v){return v.empty() || v.size()==view_width;};
-@@ -835,6 +842,10 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+@@ -835,6 +844,10 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
                  }
              }
          }
@@ -293,7 +337,7 @@ index e4897f1..76fc92f 100644
          if (world_mask && scene && scene->count && (line.dispcnt&0x1087)==0x1000) {
              // Widen the display copy only. Preserve original OBJ priority,
              // affine parameters and every sprite in the native viewport.
-@@ -883,6 +894,40 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+@@ -883,6 +896,40 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
                  }
              }
          }
@@ -334,28 +378,114 @@ index e4897f1..76fc92f 100644
          meta(133)[2]=p.world_left;meta(133)[3]=p.world_right;
          for(unsigned i=0;i<2;++i) {
              const auto& a=p.affine[i];
-@@ -897,6 +942,8 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+@@ -897,6 +944,16 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
              auto* affine=meta(129+i*2);auto* delta=meta(130+i*2);
              for(unsigned j=0;j<4;++j){affine[j]=GLint(values[j]);delta[j]=GLint(values[4+j]);}
              meta(133)[i]=int(a.high_resolution)|(int(a.filter)<<1)|(int(a.high_resolution_filter)<<2);
 +            if(use_exact && a.high_resolution)for(std::size_t k=0;k<exact->size();++k)
 +                if((*exact)[k].index==130+i)meta(133)[i]|=8|GLint(k<<4);
++        }
++    }
++    if(exact) {
++        static_assert(sizeof(GLint)==sizeof(float));
++        auto* out=s.native_meta.data()+size_t(meta_width)*view_height*4;
++        for(std::size_t i=0;i<exact->size() && (i+1)*2<=meta_width;++i,out+=8) {
++            const auto& m=(*exact)[i].m;const float values[8]={m[0],m[1],m[4],0.f,m[2],m[3],m[5],0.f};
++            std::memcpy(out,values,sizeof(values));
          }
      }
      const unsigned policy_height=std::max(1u,(policy_lines+policy_slots-1)/policy_slots);
-@@ -959,6 +1006,11 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
-                 uniform("window_plane",4);uniform("grading",6);uniform("graded",0);uniform("scale",scale);
+@@ -908,6 +965,17 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+         if(s.output)SDL_DestroyTexture(s.output);
+         s.output=replacement;s.width=s.requested_w=width;s.height=s.requested_h=height;
+         if(s.native_graded){SDL_DestroyTexture(s.native_graded);s.native_graded=nullptr;}
++        for(auto*& part:s.native_parts){if(part)SDL_DestroyTexture(part);part=nullptr;}
++    }
++    // Skip the parts this frame does not have.
++    bool has_affine=false,has_objects=false;
++    for(const auto& line:frame.lines()) has_affine|=(line.dispcnt&7)!=0;
++    for(unsigned y=0;y<view_height;++y) has_objects|=s.native_meta[(size_t(y)*meta_width+139)*4]!=0;
++    for(unsigned i=0;i<2;++i) {
++        if(s.native_parts[i] || !(i?has_objects:has_affine))continue;
++        s.native_parts[i]=SDL_CreateTexture(s.renderer,gpu_target_format,SDL_TEXTUREACCESS_TARGET,width,height);
++        if(!s.native_parts[i])return nullptr;
++        SDL_SetTextureBlendMode(s.native_parts[i],SDL_BLENDMODE_NONE);
+     }
+     if(!s.native_windows || s.native_window_height!=view_height) {
+         auto* replacement=SDL_CreateTexture(s.renderer,gpu_target_format,SDL_TEXTUREACCESS_TARGET,240,view_height);
+@@ -918,18 +986,21 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+     }
+     auto* old=SDL_GetRenderTarget(s.renderer);
+     bool good=true;
+-    for(unsigned pass=0;pass<2 && good;++pass) {
+-        if(SDL_SetRenderTarget(s.renderer,pass==0?s.native_windows:s.output)!=0 ||
++    // pass: 0 window controls, 1 affine backgrounds, 2 objects, 3 final image.
++    for(unsigned pass=0;pass<4 && good;++pass) {
++        if((pass==1 && !has_affine) || (pass==2 && !has_objects))continue;
++        auto& program=s.native_programs[pass+1];
++        if(SDL_SetRenderTarget(s.renderer,pass==0?s.native_windows:pass<3?s.native_parts[pass-1]:s.output)!=0 ||
+            SDL_RenderFlush(s.renderer)!=0 || SDL_GL_GetCurrentContext()!=s.context){good=false;break;}
+         {
+             State restore(s.gl);
+-            if(!s.native_program) {
+-                const auto vertex=s.shader(GL_VERTEX_SHADER,vertex_source),fragment=s.shader(GL_FRAGMENT_SHADER,gba_native_fragment_source);
++            if(!program) {
++                const auto vertex=s.shader(GL_VERTEX_SHADER,vertex_source),fragment=s.shader(GL_FRAGMENT_SHADER,("#define PART "+std::to_string(pass+1)+"\n"+gba_native_fragment_source).c_str());
+                 if(vertex && fragment) {
+-                    s.native_program=s.gl.CreateProgram();s.gl.AttachShader(s.native_program,vertex);s.gl.AttachShader(s.native_program,fragment);
+-                    s.gl.bind_fragment_output(s.native_program);s.gl.LinkProgram(s.native_program);
+-                    GLint linked=0;s.gl.GetProgramiv(s.native_program,GL_LINK_STATUS,&linked);
+-                    if(!linked){char log[4096]{};s.gl.GetProgramInfoLog(s.native_program,sizeof(log),nullptr,log);
++                    program=s.gl.CreateProgram();s.gl.AttachShader(program,vertex);s.gl.AttachShader(program,fragment);
++                    s.gl.bind_fragment_output(program);s.gl.LinkProgram(program);
++                    GLint linked=0;s.gl.GetProgramiv(program,GL_LINK_STATUS,&linked);
++                    if(!linked){char log[4096]{};s.gl.GetProgramInfoLog(program,sizeof(log),nullptr,log);
+                         std::fprintf(stderr,"native_gpu: link unavailable: %s\n",log);
+                         SDL_SetError("Native GPU shader linking failed: %s",log);good=false;}
+                 }else good=false;
+@@ -940,7 +1011,7 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                     s.image(0,GL_R8UI,256,384,GL_RED_INTEGER,GL_UNSIGNED_BYTE,nullptr);
+                     s.image(1,GL_R8UI,stride,view_height,GL_RED_INTEGER,GL_UNSIGNED_BYTE,s.native_raster.data());
+                     s.image(2,GL_RGBA32I,policy_width,policy_height,GL_RGBA_INTEGER,GL_INT,s.native_policy.data());
+-                    s.image(3,GL_RGBA32I,meta_width,view_height,GL_RGBA_INTEGER,GL_INT,s.native_meta.data());
++                    s.image(3,GL_RGBA32I,meta_width,view_height+1,GL_RGBA_INTEGER,GL_INT,s.native_meta.data());
+                     s.native_plane_bytes+=uint64_t(stride)*view_height+
+                         (uint64_t(s.native_policy.size())+s.native_meta.size())*sizeof(GLint);
+                     s.native_planes=true;
+@@ -950,13 +1021,18 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                     s.image(4,GL_RGBA8,1,1,GL_RGBA,GL_UNSIGNED_BYTE,zero);
+                 }else {
+                     for(unsigned unit=0;unit<4;++unit)s.bind(unit,s.textures[unit]);
++                    const GLuint none=s.textures[4];s.bind(5,none);s.bind(6,none);
++                    if(pass==3)for(unsigned i=0;i<2 && good;++i) {
++                        if(!(i?has_objects:has_affine))continue;
++                        s.gl.ActiveTexture(GL_TEXTURE0+5+i);good=SDL_GL_BindTexture(s.native_parts[i],nullptr,nullptr)==0;
++                    }
+                     s.gl.ActiveTexture(GL_TEXTURE0+4);
+-                    good=SDL_GL_BindTexture(s.native_windows,nullptr,nullptr)==0;
++                    good=good && SDL_GL_BindTexture(s.native_windows,nullptr,nullptr)==0;
+                 }
+-                s.gl.UseProgram(s.native_program);s.gl.BindVertexArray(s.vao);
+-                auto uniform=[&](const char* name,int value){s.gl.Uniform1i(s.gl.GetUniformLocation(s.native_program,name),value);};
++                s.gl.UseProgram(program);s.gl.BindVertexArray(s.vao);
++                auto uniform=[&](const char* name,int value){s.gl.Uniform1i(s.gl.GetUniformLocation(program,name),value);};
+                 uniform("vram_plane",0);uniform("raster_plane",1);uniform("policy_plane",2);uniform("metadata",3);
+-                uniform("window_plane",4);uniform("grading",6);uniform("graded",0);uniform("scale",scale);
++                uniform("window_plane",4);uniform("affine_part",5);uniform("object_part",6);uniform("grading",4);uniform("graded",0);uniform("scale",scale);
                  uniform("previous_weight",previous ? int(previous_weight) : 0);
                  uniform("view_width",view_width);uniform("window_pass",pass==0?1:0);
-+                if(pass==1 && exact) {
-+                    std::vector<GLfloat> values;
-+                    for(const auto& e:*exact)values.insert(values.end(),{e.m[0],e.m[1],e.m[4],0.f,e.m[2],e.m[3],e.m[5],0.f});
-+                    s.gl.Uniform4fv(s.gl.GetUniformLocation(s.native_program,"exact"),GLsizei(values.size()/4),values.data());
-+                }
                  s.gl.Viewport(0,0,pass==0?240:width,pass==0?view_height:height);s.gl.Enable(GL_SCISSOR_TEST);
-                 // Neighboring rows drawn from the same graphics memory go in one draw.
-                 const unsigned row_scale=pass==0?1:scale;
-@@ -1069,6 +1121,61 @@ bool HdGpuRenderer::readback(std::vector<uint8_t>& rgb,unsigned& width,unsigned&
+@@ -984,7 +1060,8 @@ SDL_Texture* HdGpuRenderer::render_native(const gba::GbaNativeDrawFrame& frame,
+                     }
+                 }
+                 draw_rows();
+-                if(pass==1){s.gl.ActiveTexture(GL_TEXTURE0+4);SDL_GL_UnbindTexture(s.native_windows);}
++                if(pass!=0){s.gl.ActiveTexture(GL_TEXTURE0+4);SDL_GL_UnbindTexture(s.native_windows);}
++                if(pass==3)for(unsigned i=0;i<2;++i)if(i?has_objects:has_affine){s.gl.ActiveTexture(GL_TEXTURE0+5+i);SDL_GL_UnbindTexture(s.native_parts[i]);}
+                 const auto error=s.gl.GetError();
+                 if(error!=GL_NO_ERROR){std::fprintf(stderr,"native_gpu: render GL error=0x%x; required GPU frame failed\n",unsigned(error));good=false;}
+             }
+@@ -1069,6 +1146,61 @@ bool HdGpuRenderer::readback(std::vector<uint8_t>& rgb,unsigned& width,unsigned&
      if(good){width=s.width;height=s.height;}else rgb.clear();
      return good;
  }
@@ -417,7 +547,7 @@ index e4897f1..76fc92f 100644
  unsigned HdGpuRenderer::width()const{return impl_?impl_->width:0;}
  unsigned HdGpuRenderer::height()const{return impl_?impl_->height:0;}
  void HdGpuRenderer::reset(bool context_lost){
-@@ -1103,6 +1210,7 @@ SDL_Texture* HdGpuRenderer::native_display(const runtime::ColorLut*){return null
+@@ -1103,6 +1235,7 @@ SDL_Texture* HdGpuRenderer::native_display(const runtime::ColorLut*){return null
  bool HdGpuRenderer::readback_native(std::vector<uint8_t>&){return false;}
  #endif
  bool HdGpuRenderer::readback(std::vector<uint8_t>&,unsigned&,unsigned&){return false;}
@@ -857,7 +987,7 @@ index 0000000..a662840
 +};
 +}
 diff --git a/src/runtime/host_window.cpp b/src/runtime/host_window.cpp
-index 3384dd8..a1c4e7c 100644
+index 3384dd8..d4c092d 100644
 --- a/src/runtime/host_window.cpp
 +++ b/src/runtime/host_window.cpp
 @@ -1,3 +1,5 @@
@@ -927,7 +1057,17 @@ index 3384dd8..a1c4e7c 100644
      SDL_GameController* controller = nullptr;
      SDL_Rect camera{};
      SDL_JoystickID      controller_id = -1;
-@@ -518,6 +558,9 @@ struct Backend {
+@@ -410,6 +450,9 @@ struct Backend {
+     // Virtual gamepad capability (Android by default; desktop via
+     // GBARECOMP_TOUCH_CONTROLS) and its player-controlled visibility.
+     bool touch_controls = false;
++    // The pad hides while a controller plays and nobody has touched the screen lately.
++    bool controller_plays = false;
++    Uint32 last_touch = 0;
+     bool pad_visible = false;
+     bool pad_choice_saved = false;
+     // Player-placed pad toggle: centre as a fraction of the safe area, so it
+@@ -518,6 +561,9 @@ struct Backend {
      bool integer_scale = false;
      bool scanlines = false;
      int scanline_strength = 35;
@@ -937,7 +1077,7 @@ index 3384dd8..a1c4e7c 100644
      std::string launcher_config_path;
      bool sharp_filter = false;
  
-@@ -533,6 +576,12 @@ struct Backend {
+@@ -533,6 +579,12 @@ struct Backend {
      int pad_axis_dirs[20] = {};
      int pad_deadzone = 6553;
  #endif
@@ -950,7 +1090,7 @@ index 3384dd8..a1c4e7c 100644
      HotkeyBind   hotkeys[HK_COUNT];     // [KeyMap] bindings
      SDL_Scancode assist_key[2] = {
          SDL_SCANCODE_1, SDL_SCANCODE_2
-@@ -592,6 +641,7 @@ void close_game_controller(Backend* b) {
+@@ -592,6 +644,7 @@ void close_game_controller(Backend* b) {
  
  #if defined(GBARECOMP_GBA_PAD_BINDS)
  void load_controller_bindings(Backend* b) {
@@ -958,7 +1098,7 @@ index 3384dd8..a1c4e7c 100644
      std::string directory=b->input_config_dir;
      if(directory.empty()) {char* base=SDL_GetBasePath();if(base){directory=base;SDL_free(base);}}
      const std::string path=directory+"/input.ini";
-@@ -667,6 +717,101 @@ void open_first_game_controller(Backend* b) {
+@@ -667,6 +720,107 @@ void open_first_game_controller(Backend* b) {
      }
  }
  
@@ -989,9 +1129,15 @@ index 3384dd8..a1c4e7c 100644
 +        }
 +        return;
 +    }
++    if (e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION) {
++        b->last_touch = SDL_GetTicks();
++        b->controller_plays = false;
++    }
 +    SDL_JoystickID used = -1;
 +    if (e.type == SDL_CONTROLLERBUTTONDOWN) used = e.cbutton.which;
 +    else if (e.type == SDL_CONTROLLERAXISMOTION && std::abs(int(e.caxis.value)) > 16000) used = e.caxis.which;
++    // With two players, one may hold the pad and the other the screen.
++    if (used >= 0 && (!b->last_touch || SDL_GetTicks() - b->last_touch > 6000)) b->controller_plays = true;
 +    if (used < 0 || used == b->controller_id) return;
 +    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
 +        if (SDL_JoystickGetDeviceInstanceID(i) != used) continue;
@@ -1060,7 +1206,137 @@ index 3384dd8..a1c4e7c 100644
  void open_device_gyro(Backend* b) {
      if (!b || b->device_gyro) return;
  #if SDL_VERSION_ATLEAST(2, 0, 9)
-@@ -1325,6 +1470,55 @@ SDL_Scancode scancode_from_name(const char* name) {
+@@ -701,6 +855,7 @@ struct PadLayout {
+     PadCircle dpad;       // r = arm length (centre to tip)
+     float dpad_thick = 0;
+     PadCircle a, b;
++    PadCircle turn[2];    // camera, r = 0 when the title has no such action
+     PadRect l, r, select, start;
+     PadRect toggle;
+     PadRect menu;
+@@ -764,6 +919,16 @@ PadLayout compute_pad_layout(const Backend* b) {
+         p.b.y = cy + button_r * 0.9f;
+         p.l = {left + margin, top + margin, shoulder_w, shoulder_h};
+         p.r = {right - margin - shoulder_w, top + margin, shoulder_w, shoulder_h};
++        if (g_controls_defaults) {
++            // Fighting layout: the four actions under the right thumb, placed as on a
++            // gamepad (A bottom, B left, R top, L right).
++            const float br = 6.2f * s * mm, step = 9.4f * s * mm;
++            const float x = right - margin - br - step, y = bottom - margin - br - step;
++            p.a = {x, y + step, br};
++            p.b = {x - step, y, br};
++            p.r = {x - br, y - step - br, br * 2, br * 2};
++            p.l = {x + step - br, y - br, br * 2, br * 2};
++        }
+         const float mid = (left + right) * 0.5f;
+         p.select = {mid - pill_w - 3.0f * mm, bottom - margin - pill_h, pill_w, pill_h};
+         p.start = {mid + 3.0f * mm, bottom - margin - pill_h, pill_w, pill_h};
+@@ -800,8 +965,16 @@ PadLayout compute_pad_layout(const Backend* b) {
+     p.toggle = {cx - tw * 0.5f, cy - th * 0.5f, tw, th};
+     // Keep Settings reachable when every game button is hidden. Its host
+     // control stays between the shoulders, inside the same safe-area bounds.
++    if (g_controls_defaults) {
++        // Turn the camera: two small buttons just out of the D-pad's reach.
++        const float br = 4.2f * s * mm;
++        for (int i = 0; i < 2; ++i)
++            p.turn[i] = {p.dpad.x + (i ? 1 : -1) * 6.0f * s * mm, p.dpad.y - arm * 1.35f - br * 1.25f, br};
++    }
+     p.menu = {(left + right) * 0.5f - 7.5f * mm, top + margin,
+               15.0f * mm, shoulder_h};
++    // The middle of the top edge holds the fight clock.
++    if (g_controls_defaults) p.menu = {right - margin - 13.0f * mm, top + margin * 0.5f, 13.0f * mm, 6.0f * mm};
+     return p;
+ }
+ 
+@@ -812,7 +985,13 @@ uint16_t pad_buttons_at(const PadLayout& p, float x, float y, float mm) {
+     const float reach = p.dpad.r * 1.35f;
+     if (std::abs(dx) <= reach && std::abs(dy) <= reach) {
+         const float dead = p.dpad.r * 0.18f;
+-        if (std::abs(dx) > std::abs(dy)) {
++        if (g_controls_defaults) {
++            // Eight ways: an axis counts while it holds over 0.41 (tan 22.5) of the other.
++            if (std::hypot(dx, dy) > dead) {
++                if (std::abs(dx) > std::abs(dy) * 0.414f) buttons |= dx > 0 ? 1u << 4 : 1u << 5;
++                if (std::abs(dy) > std::abs(dx) * 0.414f) buttons |= dy < 0 ? 1u << 6 : 1u << 7;
++            }
++        } else if (std::abs(dx) > std::abs(dy)) {
+             if (dx > dead) buttons |= 1u << 4;   // Right
+             if (dx < -dead) buttons |= 1u << 5;  // Left
+         } else {
+@@ -825,6 +1004,23 @@ uint16_t pad_buttons_at(const PadLayout& p, float x, float y, float mm) {
+         const float r = c.r * scale;
+         return ex * ex + ey * ey <= r * r;
+     };
++    for (int i = 0; i < 2; ++i) if (p.turn[i].r > 0 && in_circle(p.turn[i], 1.25f)) return uint16_t(1u << (10 + i));
++    if (g_controls_defaults) {
++        // The nearest of the four, so that neighbours never both answer.
++        const PadCircle four[] = {p.a, p.b, {p.r.x + p.r.w / 2, p.r.y + p.r.h / 2, p.r.w / 2},
++                                  {p.l.x + p.l.w / 2, p.l.y + p.l.h / 2, p.l.w / 2}};
++        constexpr int bits[] = {0, 1, 8, 9};
++        int best = -1;
++        float least = 0;
++        for (int i = 0; i < 4; ++i) {
++            const float d = std::hypot(x - four[i].x, y - four[i].y);
++            if (d <= four[i].r * 1.5f && (best < 0 || d < least)) { best = i; least = d; }
++        }
++        if (best >= 0) buttons |= 1u << bits[best];
++        if (p.select.contains(x, y, mm)) buttons |= 1u << 2;
++        if (p.start.contains(x, y, mm)) buttons |= 1u << 3;
++        return buttons;
++    }
+     if (in_circle(p.a, 1.3f)) buttons |= 1u << 0;
+     if (in_circle(p.b, 1.3f)) buttons |= 1u << 1;
+     const float pad = 2.0f * mm;
+@@ -1107,7 +1303,7 @@ private:
+ #endif
+ 
+ void draw_touch_pad(Backend* b, HostOverlay& ov) {
+-    if (!b->pad_visible || !b->touch_controls) return;
++    if (!b->pad_visible || !b->touch_controls || b->controller_plays) return;
+     const PadLayout p = compute_pad_layout(b);
+     const uint16_t held = active_touch_buttons(b);
+     const auto S = OverlaySpace::Drawable;
+@@ -1149,15 +1345,27 @@ void draw_touch_pad(Backend* b, HostOverlay& ov) {
+         ov.fill_rect(r.x, r.y, r.w, r.h, radius, on(bit) ? pressed : backing, S);
+         ov.stroke_rect(r.x, r.y, r.w, r.h, radius, line, outline, S);
+         if (ov.text_supported()) {
+-            const float size = std::min(r.h * 0.62f, 3.4f * mm);
++            const float size = std::min(r.h * 0.62f, r.w == r.h ? 5.2f * mm : 3.4f * mm);
+             ov.text(r.x + r.w * 0.5f, r.y + (r.h - size) * 0.5f, size, label, text,
+                     OverlayAlign::Center, S);
+         }
+     };
+-    pill(p.l, 9, "L", 2.0f * mm);
+-    pill(p.r, 8, "R", 2.0f * mm);
++    const float round = g_controls_defaults ? p.r.w * 0.5f : 2.0f * mm;
++    pill(p.l, 9, "L", round);
++    pill(p.r, 8, "R", round);
+     pill(p.select, 2, "SELECT", p.select.h * 0.5f);
+     pill(p.start, 3, "START", p.start.h * 0.5f);
++    // Camera: round arrows, drawn by hand so that they need no font glyph.
++    for (int i = 0; i < 2; ++i) {
++        const PadCircle& k = p.turn[i];
++        if (k.r <= 0) continue;
++        const float way = i ? 1.0f : -1.0f, q = k.r * 0.5f, h = k.r * 0.28f;
++        ov.fill_circle(k.x, k.y, k.r, on(10 + i) ? pressed : backing, S);
++        ov.stroke_circle(k.x, k.y, k.r, line, outline, S);
++        ov.arc(k.x, k.y, q, line, i ? 0.3f : 0.0f, i ? 1.0f : 0.7f, label, S);
++        for (float side : {-1.0f, 1.0f})
++            ov.line(k.x + way * h, k.y - q, k.x - way * h * 0.3f, k.y - q + side * h, line, label, S);
++    }
+ }
+ void draw_pad_toggle(Backend* b, HostOverlay& ov) {
+     if (!pad_toggle_available(b)) return;
+@@ -1181,7 +1389,7 @@ void draw_pad_toggle(Backend* b, HostOverlay& ov) {
+ }
+ 
+ void draw_menu_button(Backend* b, HostOverlay& ov) {
+-    if (!menu_button_available(b)) return;
++    if (!menu_button_available(b) || b->controller_plays) return;
+     const auto r = compute_pad_layout(b).menu;
+     const auto space = OverlaySpace::Drawable;
+     ov.fill_rect(r.x, r.y, r.w, r.h, r.h * 0.25f, {20, 26, 38, 170}, space);
+@@ -1325,6 +1533,55 @@ SDL_Scancode scancode_from_name(const char* name) {
      return SDL_SCANCODE_UNKNOWN;
  }
  
@@ -1116,7 +1392,7 @@ index 3384dd8..a1c4e7c 100644
  // Parse a [KeyMap] value ("Ctrl+R", "Alt+Return", "F", "" = unbound) into a
  // HotkeyBind. Mirrors the format recomp-ui's hotkey editor writes
  // (SDL keycode name with Ctrl+/Alt+/Shift+ prefixes).
-@@ -1416,10 +1610,15 @@ runtime::ColorSettings resolve_color_settings(const char* toml_screen) {
+@@ -1416,10 +1673,15 @@ runtime::ColorSettings resolve_color_settings(const char* toml_screen) {
  void gba_audio_callback(void* userdata, Uint8* stream, int len) {
      auto* b = static_cast<Backend*>(userdata);
      SDL_memset(stream, 0, len);
@@ -1134,7 +1410,7 @@ index 3384dd8..a1c4e7c 100644
              rab_pull(&b->bridge, reinterpret_cast<int16_t*>(stream), frames);
          SDL_UnlockMutex(b->audio_mtx);
      } else {
-@@ -1750,7 +1949,8 @@ bool runtime_ui_event(Backend* b, const SDL_Event& e) {
+@@ -1750,7 +2012,8 @@ bool runtime_ui_event(Backend* b, const SDL_Event& e) {
          const bool down = e.type == SDL_CONTROLLERBUTTONDOWN;
          SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
          if (button == SDL_CONTROLLER_BUTTON_LEFTSTICK || button == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
@@ -1144,7 +1420,7 @@ index 3384dd8..a1c4e7c 100644
              return true;
          }
          if (down && pad &&
-@@ -1818,9 +2018,13 @@ bool runtime_ui_event(Backend* b, const SDL_Event& e) {
+@@ -1818,9 +2081,13 @@ bool runtime_ui_event(Backend* b, const SDL_Event& e) {
          switch (e.key.keysym.scancode) {
              case SDL_SCANCODE_ESCAPE:
              case SDL_SCANCODE_AC_BACK: input = RECOMP_RUNTIME_UI_INPUT_BACK; break;
@@ -1158,7 +1434,7 @@ index 3384dd8..a1c4e7c 100644
              case SDL_SCANCODE_RIGHT: input = RECOMP_RUNTIME_UI_INPUT_RIGHT; break;
              case SDL_SCANCODE_RETURN:
              case SDL_SCANCODE_SPACE: input = RECOMP_RUNTIME_UI_INPUT_ACCEPT; break;
-@@ -1895,6 +2099,94 @@ void HostWindow::report_graphics_error(const char* reason) {
+@@ -1895,6 +2162,94 @@ void HostWindow::report_graphics_error(const char* reason) {
          std::fprintf(stderr, "[gbarecomp:graphics] Could not display the error: %s\n", SDL_GetError());
  }
  
@@ -1253,7 +1529,7 @@ index 3384dd8..a1c4e7c 100644
  bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
                        const char* screen, bool linear_filter, bool sharp_filter,
                        bool resize_driven_view,
-@@ -2022,9 +2314,27 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -2022,9 +2377,27 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
      // Explicit unattended native-front-end override; owner handoffs omit it.
      if (const char* hidden = std::getenv("GBARECOMP_QA_HIDDEN"); hidden && hidden[0] == '1')
          window_flags = (window_flags & ~SDL_WINDOW_SHOWN) | SDL_WINDOW_HIDDEN;
@@ -1283,7 +1559,7 @@ index 3384dd8..a1c4e7c 100644
                                   win_w, win_h,
                                   window_flags);
      if (!b->window) {
-@@ -2292,6 +2602,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
+@@ -2292,6 +2665,7 @@ bool HostWindow::open(int scale, int base_w, int base_h, const char* title,
              // after roughly four video frames have been queued.
          } else {
              b->audio_mtx = SDL_CreateMutex();
@@ -1291,7 +1567,7 @@ index 3384dd8..a1c4e7c 100644
              rab_config cfg;
              rab_config_defaults(&cfg);
              cfg.channels    = 2;
-@@ -2639,6 +2950,8 @@ void HostWindow::close() {
+@@ -2639,6 +3013,8 @@ void HostWindow::close() {
      if (b->bridge_ready) rab_free(&b->bridge);
      if (b->audio_mtx) SDL_DestroyMutex(b->audio_mtx);
      close_game_controller(b);
@@ -1300,7 +1576,7 @@ index 3384dd8..a1c4e7c 100644
      if (b->device_gyro) SDL_SensorClose(b->device_gyro);
  #if defined(__ANDROID__)
      // The process outlives a game session (a launcher Activity can keep it),
-@@ -2656,6 +2969,7 @@ void HostWindow::close() {
+@@ -2656,6 +3032,7 @@ void HostWindow::close() {
      runtime_imgui_shutdown(b);
  #endif
      rp_sdl2_reset_sharp(b->presentation);
@@ -1308,9 +1584,42 @@ index 3384dd8..a1c4e7c 100644
      b->hd_gpu.reset();
      if (b->texture)   rp_sdl2_destroy(b->presentation);
      if (b->renderer)  SDL_DestroyRenderer(b->renderer);
-@@ -2963,7 +3277,25 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
-     const SDL_Rect destination{layout.x, layout.y, layout.width, layout.height};
-     SDL_RenderCopy(b->renderer, frame_texture, nullptr, &destination);
+@@ -2733,6 +3110,13 @@ bool HostWindow::drawable_size(int* width, int* height) const {
+            *width > 0 && *height > 0;
+ }
+ 
++void HostWindow::toast(const char* text) {
++#if defined(__ANDROID__)
++    SDL_AndroidShowToast(text, 1, -1, 0, 0);
++#else
++    std::fprintf(stderr, "notice: %s\n", text);
++#endif
++}
+ bool HostWindow::hd_jobs_available() {
+ #if defined(GBARECOMP_ENABLE_PIXEL_FILTERS) && !defined(GBARECOMP_NATIVE_DRAW_JOBS)
+     if (pixel_filter() != PixelFilterKind::Off) return false; // The optional filter needs the CPU picture.
+@@ -2960,10 +3344,42 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
+     }
+     if (touch_input_enabled(b)) publish_touch_presentation(b);
+ #if defined(__ANDROID__)
+-    const SDL_Rect destination{layout.x, layout.y, layout.width, layout.height};
+-    SDL_RenderCopy(b->renderer, frame_texture, nullptr, &destination);
++    bool look_drawn = false;
++#if defined(GBARECOMP_GPU_HD_EXPERIMENT)
++    HdGpuRenderer::ScreenLook look;
++    look.crt = b->crt;
++    look.lcd = b->lcd;
++    if (b->scanlines && layout.height >= b->base_h * 2) look.scanlines = b->scanline_strength / 100.0f;
++    if (look.any() && b->hd_gpu) {
++        const float part[4] = {0, 0, 1, 1};
++        look_drawn = b->hd_gpu->draw_look(frame_texture, look, part, layout.x, layout.y,
++                                          layout.width, layout.height, b->base_w, b->base_h, drawable_h);
++    }
++#endif
++    if (!look_drawn) {
++        const SDL_Rect destination{layout.x, layout.y, layout.width, layout.height};
++        SDL_RenderCopy(b->renderer, frame_texture, nullptr, &destination);
++    }
  #else
 -    if (!b->expanded_view && !b->resize_driven_view && !b->integer_scale) {
 +    // CRT, LCD and scanline looks replace the plain copy.
@@ -1335,19 +1644,16 @@ index 3384dd8..a1c4e7c 100644
          SDL_RenderCopy(b->renderer, frame_texture, nullptr, nullptr);
      } else {
          if (layout.width > 0 && layout.height > 0) {
-@@ -2990,7 +3322,10 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
+@@ -2990,7 +3406,7 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
  #endif
      // Present-time CRT-style bands never alter the guest framebuffer or HD
      // readback. At less than 2x there is no room for a dark half-scanline.
 -    if (b->scanlines && b->scanline_strength > 0 && layout.height >= b->base_h * 2) {
-+#if defined(__ANDROID__)
-+    const bool look_drawn = false;
-+#endif
 +    if (!look_drawn && b->scanlines && b->scanline_strength > 0 && layout.height >= b->base_h * 2) {
          int logical_w = 0, logical_h = 0;
          SDL_RenderGetLogicalSize(b->renderer, &logical_w, &logical_h);
          SDL_RenderSetLogicalSize(b->renderer, 0, 0);
-@@ -3038,7 +3373,10 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
+@@ -3038,7 +3454,10 @@ void HostWindow::present(const uint8_t* rgb888, unsigned sampled_w, unsigned sam
      }
      // MC-WS-002: time the present itself (vsync blocks here — or doesn't)
      // and stamp the DWM refresh counter into the cadence ring.
@@ -1359,7 +1665,7 @@ index 3384dd8..a1c4e7c 100644
          const uint64_t cad_qpc0 = SDL_GetPerformanceCounter();
          SDL_RenderPresent(b->renderer);
          b->cadence.record(cad_qpc0, SDL_GetPerformanceCounter(), b->fullscreen);
-@@ -3092,6 +3430,20 @@ void HostWindow::load_input_config(const char* dir,
+@@ -3092,6 +3511,20 @@ void HostWindow::load_input_config(const char* dir,
          }
      });
  
@@ -1380,7 +1686,7 @@ index 3384dd8..a1c4e7c 100644
      // config.ini [KeyMap] (keycode names with Ctrl+/Alt+/Shift+ prefixes).
      ini_scan_section(config_path.c_str(), "KeyMap",
                       [b](const char* key, const char* val) {
-@@ -3126,6 +3478,10 @@ void HostWindow::load_input_config(const char* dir,
+@@ -3126,6 +3559,10 @@ void HostWindow::load_input_config(const char* dir,
  #endif
      });
  #if defined(GBARECOMP_GBA_PAD_BINDS)
@@ -1391,7 +1697,7 @@ index 3384dd8..a1c4e7c 100644
      if(!b->preferred_pad_guid.empty() && b->controller) {
          char guid[40];SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(
              SDL_GameControllerGetJoystick(b->controller)),guid,sizeof(guid));
-@@ -3136,6 +3492,139 @@ void HostWindow::load_input_config(const char* dir,
+@@ -3136,6 +3573,139 @@ void HostWindow::load_input_config(const char* dir,
  #endif
  }
  
@@ -1531,7 +1837,7 @@ index 3384dd8..a1c4e7c 100644
  bool HostWindow::assist_tools_enabled() const {
      if (!open_ || !impl_) return true;
      return static_cast<const Backend*>(impl_)->assist_tools;
-@@ -3163,6 +3652,14 @@ void HostWindow::set_fullscreen(int mode) {
+@@ -3163,6 +3733,14 @@ void HostWindow::set_fullscreen(int mode) {
      Uint32 flag = mode == 2 ? SDL_WINDOW_FULLSCREEN
                  : mode == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP
                              : 0;
@@ -1546,7 +1852,7 @@ index 3384dd8..a1c4e7c 100644
      if (SDL_SetWindowFullscreen(b->window, flag) == 0) {
          b->fullscreen = mode;
          // Record which panel/mode the cadence data now runs on.
-@@ -3178,6 +3675,13 @@ int HostWindow::fullscreen() const {
+@@ -3178,6 +3756,13 @@ int HostWindow::fullscreen() const {
      return static_cast<const Backend*>(impl_)->fullscreen;
  }
  
@@ -1560,7 +1866,7 @@ index 3384dd8..a1c4e7c 100644
  void HostWindow::adjust_scale(int delta) {
      if (!open_ || !impl_) return;
  #if defined(__ANDROID__)
-@@ -3203,6 +3707,53 @@ void HostWindow::set_volume(int pct) {
+@@ -3203,6 +3788,53 @@ void HostWindow::set_volume(int pct) {
      b->volume = pct;
  }
  
@@ -1614,7 +1920,7 @@ index 3384dd8..a1c4e7c 100644
  int HostWindow::volume() const {
      if (!open_ || !impl_) return 100;
      return static_cast<const Backend*>(impl_)->volume;
-@@ -3536,6 +4087,8 @@ HostWindow::Events HostWindow::pump() {
+@@ -3536,6 +4168,8 @@ HostWindow::Events HostWindow::pump() {
  
      SDL_Event e;
      while (SDL_PollEvent(&e)) {
@@ -1623,7 +1929,7 @@ index 3384dd8..a1c4e7c 100644
  #if SDL_VERSION_ATLEAST(2,0,4)
          if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) {
              if (b->hd_gpu) b->hd_gpu->reset(e.type == SDL_RENDER_DEVICE_RESET);
-@@ -3798,8 +4351,21 @@ HostWindow::Events HostWindow::pump() {
+@@ -3798,8 +4432,21 @@ HostWindow::Events HostWindow::pump() {
      // Build the GBA KEYINPUT value from current keyboard state via the
      // rebindable table (keybinds.ini; defaults in kDefaultBinds).
      const Uint8* ks = SDL_GetKeyboardState(nullptr);
@@ -1646,7 +1952,7 @@ index 3384dd8..a1c4e7c 100644
          SDL_Scancode sc = b->bind_sc[bit];
          if (sc != SDL_SCANCODE_UNKNOWN && ks[sc])
              keys &= static_cast<uint16_t>(~(1u << bit));
-@@ -3808,7 +4374,7 @@ HostWindow::Events HostWindow::pump() {
+@@ -3808,7 +4455,7 @@ HostWindow::Events HostWindow::pump() {
      // SDL's standard controller vocabulary maps naturally to the ten GBA
      // inputs. Keyboard and controller are additive so either can be used at
      // any time, including while testing motion.
@@ -1655,7 +1961,12 @@ index 3384dd8..a1c4e7c 100644
  #if defined(GBARECOMP_GBA_PAD_BINDS)
          /* Older UI pins supply ten sources; newer pins append ten alternate
           * sources. Rebuild KEYINPUT from all held sources on every poll. */
-@@ -3849,8 +4415,10 @@ HostWindow::Events HostWindow::pump() {
+@@ -3846,11 +4493,15 @@ HostWindow::Events HostWindow::pump() {
+     if (b->touch_controls) {
+         const uint16_t touch_buttons = active_touch_buttons(b);
+         keys &= static_cast<uint16_t>(~touch_buttons);
++        // Fingers and keyboard are the same player.
++        if (g_controls_defaults) ev.device_keys[0] &= static_cast<uint16_t>(~touch_buttons);
      }
      ev.keyinput = keys;
  #if defined(GBARECOMP_RUNTIME_UI)
@@ -1667,7 +1978,7 @@ index 3384dd8..a1c4e7c 100644
      // The Select+Start chord was for the menu: keep both from the game until
      // they are released, so closing the menu doesn't hand it a held Start.
      if (b->runtime_ui_chord_held) {
-@@ -3928,8 +4496,14 @@ HostWindow::Events HostWindow::pump() {
+@@ -3928,8 +4579,25 @@ HostWindow::Events HostWindow::pump() {
           ks[fast_sc]) || assist_control_down(b, b->assist_pad[1]))
          ev.fast_forward = true;
  
@@ -1675,6 +1986,17 @@ index 3384dd8..a1c4e7c 100644
 +        if (control_held(b, 11, ks)) ev.fast_forward = true;
 +        ev.host_actions = uint32_t(control_held(b, 12, ks)) | uint32_t(control_held(b, 13, ks)) << 1 |
 +                          uint32_t(control_held(b, 14, ks)) << 2;
++        if (b->touch_controls && !runtime_menu_open(b)) {
++            // R also skips dialogue, as Y does on a gamepad.
++            if (active_touch_buttons(b) & 1u << 8) ev.host_actions |= 4u;
++            ev.host_actions |= active_touch_buttons(b) >> 10 & 3u;
++            // A finger dragged sideways outside the buttons turns the camera.
++            for (const auto& t : b->touches) {
++                if (!t.active || !t.routed) continue;
++                const float dx = t.x - t.start_x;
++                if (std::abs(dx) > 4.0f * b->px_per_mm) ev.host_actions |= dx < 0 ? 1u : 2u;
++            }
++        }
 +    }
 +
      const SDL_Scancode rewind_sc = b->assist_key[0];
@@ -1683,7 +2005,21 @@ index 3384dd8..a1c4e7c 100644
          (rewind_sc > SDL_SCANCODE_UNKNOWN && rewind_sc < SDL_NUM_SCANCODES &&
           ks[rewind_sc]) || assist_control_down(b, b->assist_pad[0]);
      const Uint32 rewind_now = SDL_GetTicks();
-@@ -3997,8 +4571,20 @@ void HostWindow::load_input_config(const char* /*dir*/,
+@@ -3978,6 +4646,13 @@ bool HostWindow::drawable_size(int* /*width*/, int* /*height*/) const {
+     return false;
+ }
+ 
++void HostWindow::toast(const char* text) {
++#if defined(__ANDROID__)
++    SDL_AndroidShowToast(text, 1, -1, 0, 0);
++#else
++    std::fprintf(stderr, "notice: %s\n", text);
++#endif
++}
+ bool HostWindow::hd_jobs_available() { return false; }
+ bool HostWindow::present_hd(const gba::GbaHighResolutionFrame::DrawFrame&) { return false; }
+ bool HostWindow::readback_hd(std::vector<uint8_t>&,unsigned&,unsigned&) { return false; }
+@@ -3997,8 +4672,20 @@ void HostWindow::load_input_config(const char* /*dir*/,
                                     const char* /*keybinds_filename*/) {}
  void HostWindow::set_fullscreen(int /*mode*/) {}
  int  HostWindow::fullscreen() const { return 0; }
@@ -1705,7 +2041,7 @@ index 3384dd8..a1c4e7c 100644
  int  HostWindow::window_scale() const { return 1; }
  void HostWindow::set_linear_filter(bool /*enabled*/) {}
 diff --git a/src/runtime/host_window.h b/src/runtime/host_window.h
-index e970555..2a1500a 100644
+index e970555..88492d9 100644
 --- a/src/runtime/host_window.h
 +++ b/src/runtime/host_window.h
 @@ -79,6 +79,10 @@ public:
@@ -1752,7 +2088,15 @@ index e970555..2a1500a 100644
      int  window_scale() const;
      void set_linear_filter(bool enabled);
      bool linear_filter() const;
-@@ -236,6 +263,11 @@ public:
+@@ -230,12 +257,19 @@ public:
+     // Service the native window-system queue without consuming input events.
+     // Long guest frames use this to remain responsive between presentations.
+     void service_events();
++    // Short system notice over the game. Only Android has them.
++    void toast(const char* text);
+ 
+     struct Events {
+         bool     quit = false;
          // GBA KEYINPUT layout. Active-low: 1 = released, 0 = pressed.
          // Bits: 0=A 1=B 2=Sel 3=Sta 4=Right 5=Left 6=Up 7=Down 8=R 9=L.
          uint16_t keyinput = 0x03FF;
@@ -1764,7 +2108,7 @@ index e970555..2a1500a 100644
          // Edge-triggered save-state slot hotkeys. F1..F9 load slot
          // 1..9; Shift+F1..F9 save slot 1..9. 0 = no request this pump.
          // The caller acts on these at the top of the loop (a clean
-@@ -252,6 +284,8 @@ public:
+@@ -252,6 +286,8 @@ public:
          // held (default Tab). Uncaps the frame limiter for as long as it's
          // down.
          bool     fast_forward = false;
@@ -1773,6 +2117,230 @@ index e970555..2a1500a 100644
          // Repeating global Assist binding. It fires immediately, then every
          // half-second while held so one-second rewind steps move backward at
          // approximately normal speed.
+diff --git a/src/runtime/lockstep.cpp b/src/runtime/lockstep.cpp
+new file mode 100644
+index 0000000..d04db9d
+--- /dev/null
++++ b/src/runtime/lockstep.cpp
+@@ -0,0 +1,182 @@
++#include "lockstep.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <thread>
++
++#if defined(_WIN32)
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#else
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#define closesocket ::close
++using SOCKET = int;
++constexpr SOCKET INVALID_SOCKET = -1;
++#endif
++
++namespace gbarecomp {
++namespace {
++using Clock = std::chrono::steady_clock;
++constexpr std::uint32_t kMagic = 0x314C4253, kRing = 256, kNone = 0xFFFFFFFFu;
++constexpr std::size_t kHeader = 40, kMost = 64;
++constexpr unsigned kFirstDelay = 3, kMostDelay = 8;
++constexpr auto kStartGrace = std::chrono::seconds(90), kGrace = std::chrono::seconds(15);
++void put32(std::uint8_t* p, std::uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = std::uint8_t(v >> (i * 8)); }
++std::uint32_t get32(const std::uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | std::uint32_t(p[3]) << 24; }
++}
++
++struct Lockstep::Impl {
++    SOCKET socket = INVALID_SOCKET;
++    sockaddr_in peer{};
++    bool host = false, known = false;
++    std::uint32_t session = 0;
++    std::atomic<bool> stop{false};
++    std::thread thread;
++    std::mutex m;
++    std::condition_variable news;
++    // next_* is the first frame without input; acked is the peer's next_remote.
++    std::uint16_t mine[kRing]{}, theirs[kRing]{};
++    std::uint32_t next_mine = 0, next_theirs = 0, acked = 0, now = 0;
++    std::uint32_t hash_frame[8], hash_value[8]{}, last_hash = kNone, last_value = 0, peer_hash = kNone, peer_value = 0;
++    unsigned delay = kFirstDelay, ask = 0, late = 0, measured = 0;
++    int lead = 0, peer_lead = 0;
++    double drift = 0;
++    bool heard = false, left = false, split = false;
++    Clock::time_point last_heard = Clock::now(), last_sent{};
++
++    void send(bool bye = false) {   // with m held
++        if (!known) return;
++        std::uint8_t b[kHeader + kMost * 2]{};
++        const std::uint32_t base = acked, count = std::min<std::uint32_t>(next_mine - base, kMost);
++        put32(b, kMagic); put32(b + 4, session);
++        b[8] = std::uint8_t((host ? 1 : 0) | (bye ? 2 : 0)); b[9] = std::uint8_t(ask); b[10] = std::uint8_t(count);
++        put32(b + 12, next_theirs); put32(b + 16, base); put32(b + 20, now);
++        put32(b + 24, last_hash); put32(b + 28, last_value); put32(b + 32, std::uint32_t(lead));
++        for (std::uint32_t i = 0; i < count; ++i) { const auto v = mine[(base + i) % kRing]; b[kHeader + i * 2] = std::uint8_t(v); b[kHeader + i * 2 + 1] = std::uint8_t(v >> 8); }
++        ::sendto(socket, reinterpret_cast<const char*>(b), int(kHeader + count * 2), 0, reinterpret_cast<const sockaddr*>(&peer), sizeof peer);
++        last_sent = Clock::now();
++    }
++    void check() {   // with m held
++        if (peer_hash == kNone) return;
++        for (int i = 0; i < 8; ++i)
++            if (hash_frame[i] == peer_hash && hash_value[i] != peer_value && !split) {
++                split = true;
++                std::fprintf(stderr, "lockstep: states differ at frame %u (%08x, %08x)\n", peer_hash, hash_value[i], peer_value);
++            }
++    }
++    void receive(const std::uint8_t* b, std::size_t n, const sockaddr_in& from) {
++        if (n < kHeader || get32(b) != kMagic || get32(b + 4) != session || ((b[8] & 1) != 0) == host) return;
++        const std::uint32_t count = b[10], ack = get32(b + 12), base = get32(b + 16);
++        if (count > kMost || n != kHeader + count * 2) return;
++        std::lock_guard lock(m);
++        // Nothing beyond what was really sent, and no more than the ring can hold.
++        if (ack > next_mine || base > next_theirs || base + count > now + kRing / 2) return;
++        peer = from; known = heard = true; last_heard = Clock::now();
++        acked = std::max(acked, ack);
++        for (; next_theirs < base + count; ++next_theirs) { const auto* p = b + kHeader + (next_theirs - base) * 2; theirs[next_theirs % kRing] = std::uint16_t(p[0] | p[1] << 8); }
++        delay = std::clamp<unsigned>(b[9], delay, kMostDelay);
++        lead = int(now - get32(b + 20)); peer_lead = int(get32(b + 32));
++        peer_hash = get32(b + 24); peer_value = get32(b + 28);
++        check();
++        if (b[8] & 2) left = true;
++        news.notify_all();
++    }
++    void run() {
++        while (!stop) {
++            fd_set set; FD_ZERO(&set); FD_SET(socket, &set);
++            timeval wait{0, 5000};
++            if (::select(int(socket) + 1, &set, nullptr, nullptr, &wait) > 0) {
++                std::uint8_t b[512]; sockaddr_in from{}; socklen_t size = sizeof from;
++                const auto n = ::recvfrom(socket, reinterpret_cast<char*>(b), sizeof b, 0, reinterpret_cast<sockaddr*>(&from), &size);
++                if (n > 0) receive(b, std::size_t(n), from);
++                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            }
++            std::lock_guard lock(m);
++            const auto quiet = Clock::now() - last_sent;
++            if (quiet > std::chrono::milliseconds(acked < next_mine ? 15 : 200)) send();
++            if (Clock::now() - last_heard > (heard ? Clock::duration(kGrace) : Clock::duration(kStartGrace)) && !left) { left = true; news.notify_all(); }
++        }
++    }
++};
++
++bool Lockstep::start(bool host, const std::string& address, int port, std::uint32_t session) {
++    stop();
++#if defined(_WIN32)
++    WSADATA data; WSAStartup(MAKEWORD(2, 2), &data);
++#endif
++    auto* s = new Impl;
++    s->host = host; s->session = session;
++    std::fill(std::begin(s->hash_frame), std::end(s->hash_frame), kNone);
++    s->socket = ::socket(AF_INET, SOCK_DGRAM, 0);
++    sockaddr_in here{};
++    here.sin_family = AF_INET; here.sin_port = htons(std::uint16_t(host ? port : 0));
++    bool ok = s->socket != INVALID_SOCKET && ::bind(s->socket, reinterpret_cast<sockaddr*>(&here), sizeof here) == 0;
++    if (ok && !host) {
++        s->peer.sin_family = AF_INET; s->peer.sin_port = htons(std::uint16_t(port));
++        ok = inet_pton(AF_INET, address.c_str(), &s->peer.sin_addr) == 1;
++        s->known = ok;
++    }
++    if (!ok) {
++        std::fprintf(stderr, "lockstep: cannot open the connection\n");
++        if (s->socket != INVALID_SOCKET) closesocket(s->socket);
++        delete s;
++        return false;
++    }
++    impl_ = s;
++    s->thread = std::thread([s] { s->run(); });
++    return true;
++}
++void Lockstep::stop() {
++    if (!impl_) return;
++    impl_->stop = true;
++    impl_->thread.join();
++    for (int i = 0; i < 3; ++i) { std::lock_guard lock(impl_->m); impl_->send(true); }
++    closesocket(impl_->socket);
++    delete impl_;
++    impl_ = nullptr;
++}
++void Lockstep::local(std::uint32_t frame, std::uint16_t input) {
++    std::lock_guard lock(impl_->m);
++    impl_->now = frame;
++    const std::uint32_t before = impl_->next_mine;
++    while (impl_->next_mine <= frame + impl_->delay) impl_->mine[impl_->next_mine++ % kRing] = input;
++    if (impl_->next_mine != before) impl_->send();
++    impl_->drift += ((impl_->lead - impl_->peer_lead) / 2.0 - impl_->drift) / 32;
++}
++Lockstep::Result Lockstep::wait(std::uint32_t frame, int milliseconds, std::uint16_t out[2]) {
++    auto& s = *impl_;
++    std::unique_lock lock(s.m);
++    const auto begin = Clock::now();
++    const auto there = [&] { return s.next_theirs > frame || s.left || s.split; };
++    s.news.wait_for(lock, std::chrono::milliseconds(milliseconds), there);
++    if (s.split) return Result::Split;
++    if (s.next_theirs <= frame) return s.left ? Result::Left : Result::Waiting;
++    out[s.host ? 0 : 1] = s.mine[frame % kRing];
++    out[s.host ? 1 : 0] = s.theirs[frame % kRing];
++    // Often late: the other side has to send its buttons earlier.
++    if (Clock::now() - begin > std::chrono::milliseconds(3)) ++s.late;
++    if (++s.measured == 120) {
++        if (s.late >= 8 && frame > 600) s.ask = std::min(std::max(s.ask, kFirstDelay) + 1, kMostDelay);
++        s.late = s.measured = 0;
++    }
++    return Result::Ready;
++}
++void Lockstep::state(std::uint32_t frame, std::uint32_t hash) {
++    std::lock_guard lock(impl_->m);
++    const auto i = frame / 30 % 8;
++    impl_->hash_frame[i] = impl_->last_hash = frame;
++    impl_->hash_value[i] = impl_->last_value = hash;
++    impl_->check();
++}
++bool Lockstep::ahead() { std::lock_guard lock(impl_->m); return impl_->drift > 0.75; }
++unsigned Lockstep::delay() const { std::lock_guard lock(impl_->m); return impl_->delay; }
++} // namespace gbarecomp
+diff --git a/src/runtime/lockstep.h b/src/runtime/lockstep.h
+new file mode 100644
+index 0000000..a6e0a2f
+--- /dev/null
++++ b/src/runtime/lockstep.h
+@@ -0,0 +1,30 @@
++#pragma once
++#include <cstdint>
++#include <string>
++
++// Two devices that run the same game side by side and exchange only buttons.
++// Both boot from the same save and settings. Every frame waits for the buttons
++// that both players chose for that frame, so the two simulations stay equal.
++namespace gbarecomp {
++class Lockstep {
++public:
++    enum class Result { Ready, Waiting, Left, Split };
++    // host binds `port` and learns its peer; guest dials address:port.
++    bool start(bool host, const std::string& address, int port, std::uint32_t session);
++    void stop();
++    bool active() const { return impl_ != nullptr; }
++    // Buttons held now. They reach the game a few frames later, on both sides.
++    void local(std::uint32_t frame, std::uint16_t input);
++    // out[0] is the host's input for this frame, out[1] the guest's.
++    Result wait(std::uint32_t frame, int milliseconds, std::uint16_t out[2]);
++    // Fingerprint of the game's memory at a frame boundary.
++    void state(std::uint32_t frame, std::uint32_t hash);
++    // True when this side runs ahead and should give the other a moment.
++    bool ahead();
++    unsigned delay() const;
++    ~Lockstep() { stop(); }
++private:
++    struct Impl;
++    Impl* impl_ = nullptr;
++};
++} // namespace gbarecomp
 diff --git a/src/runtime/mod_function_hooks.cpp b/src/runtime/mod_function_hooks.cpp
 index 97c69d0..416186b 100644
 --- a/src/runtime/mod_function_hooks.cpp
@@ -1849,30 +2417,38 @@ index 97c69d0..416186b 100644
              hook.addr != pc || hook.thumb != mode) continue;
          // A decline is observational: speculative callback writes cannot leak
 diff --git a/src/runtime/native_gpu_shader.h b/src/runtime/native_gpu_shader.h
-index 042fbc8..adf9e4a 100644
+index 042fbc8..66f4e71 100644
 --- a/src/runtime/native_gpu_shader.h
 +++ b/src/runtime/native_gpu_shader.h
-@@ -9,6 +9,7 @@ uniform sampler2D grading, window_plane;
+@@ -3,7 +3,12 @@
+ // Hardware primitives from immutable raster history and captured presentation
+ // policy. No hardware layer is CPU-composited before this shader runs.
+ // The shared compiler supplies the desktop/ES version, precision and output.
++// Compiled once per PART. As a single program it overflows the registers of
++// mobile GPUs (Adreno 840: 190 ms a frame), so the picture is drawn in steps:
++// 1 window controls, 2 affine and bitmap backgrounds, 3 objects, 4 final image.
++// PART 0 is the whole program, kept as the reference to compare with.
+ inline constexpr const char* gba_native_fragment_source=R"GLSL(
++uniform sampler2D affine_part, object_part;
+ uniform usampler2D vram_plane, raster_plane;
+ uniform sampler2D grading, window_plane;
  uniform isampler2D policy_plane, metadata;
- uniform int graded, scale, view_width, window_pass;
- uniform int previous_weight;
-+uniform vec4 exact[160];  // GbaNativeDrawFrame::kMaxExact pairs of texel rows
- int row_id, native_y, native_left, row_flags, physical_x, sub_x, sub_y;
- uint byte_at(int offset) { return texelFetch(raster_plane,ivec2(offset,row_id),0).r; }
- int half_at(int offset) { return int(byte_at(offset)|(byte_at(offset+1)<<8u)); }
-@@ -56,6 +57,11 @@ void insert_pixel(inout Pixel top,inout Pixel second,Pixel candidate) {
+@@ -56,6 +61,14 @@ void insert_pixel(inout Pixel top,inout Pixel second,Pixel candidate) {
  int displacement(int delta,int subpixel) {
      return floor_div(delta*previous_weight + ((2*subpixel+1)*32768)/scale,65536);
  }
++// kMaxExact pairs of texel rows, in the extra last row of the metadata. As a
++// uniform array, Adreno drivers copied all of it for every pixel (10x slower).
++vec3 exact_row(int index) { return intBitsToFloat(texelFetch(metadata,ivec2(index,textureSize(metadata,0).y-1),0)).xyz; }
 +// Texel at the center of this output pixel, or of the native one at 1x.
 +vec2 exact_texel(int index,int x,int y) {
 +    vec3 p=vec3(float(x)+(float(sub_x)+0.5)/float(scale),float(y)+(float(sub_y)+0.5)/float(scale),1.0);
-+    return vec2(dot(exact[index*2].xyz,p),dot(exact[index*2+1].xyz,p));
++    return vec2(dot(exact_row(index*2),p),dot(exact_row(index*2+1),p));
 +}
  // 0: outside the OBJ, 1: transparent texel inside its area, 2: opaque texel.
  int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,out int mode,out int key) {
      int base=96+index*8;
-@@ -74,9 +80,10 @@ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,o
+@@ -74,9 +87,10 @@ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,o
      if((sx&256)!=0)sx-=512;if(sy>=160)sy-=256;
      int tile=a2&1023;
      if((dispcnt&7)>=3 && tile<512)return 0;
@@ -1884,7 +2460,7 @@ index 042fbc8..adf9e4a 100644
          if((flags&1)!=0) {
              if((flags&2)==0)return 0;
              sx=placement.x;sy=placement.y;object_scale=placement.z;
-@@ -90,7 +97,8 @@ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,o
+@@ -90,7 +104,8 @@ int object_pixel(int index,int x,int y,int dispcnt,bool stencil,out uint color,o
          if((flags&8)!=0)x=modulo(x,240);
      }
      ivec2 point=ivec2(x-sx,y-sy);
@@ -1894,7 +2470,56 @@ index 042fbc8..adf9e4a 100644
          ivec2 bounds=dimensions*(doubled?2:1);
          if(any(lessThan(point,ivec2(0))) || any(greaterThanEqual(point,bounds)))return 0;
          if((a0&4096)!=0) {
-@@ -210,6 +218,9 @@ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
+@@ -138,16 +153,28 @@ uint affine_index(int character,int screen,int size,int x,int y) {
+ }
+ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
+     int mode=dispcnt&7,cnt=half_at(8+layer*2);
++#if PART==2
++    if(mode==0 || (mode==1 && layer<2))return false;
++#endif
+     key=(cnt&3)*256+128+layer;
+     if((dispcnt&(256<<layer))==0)return false;
+     int character=((cnt>>2)&3)*16384,screen=((cnt>>8)&31)*2048;
+     ivec4 background_sample=policy(layer,physical_x);
+     if((background_sample.z&1)!=0)return false;
++#if PART==4
++    if(mode!=0 && (mode!=1 || layer>=2)) {
++        if(layer<2)return false;
++        ivec4 part=ivec4(floor(texelFetch(affine_part,ivec2(gl_FragCoord.xy),0)*255.0+0.5));
++        int value=layer==2?part.x|(part.y<<8):part.z|(part.w<<8);
++        color=uint(value&32767);return value>=32768;
++    }
++#endif
+     x=background_sample.x;y=background_sample.y;
+     if((cnt&64)!=0) {
+         int mosaic=half_at(76),mx=(mosaic&15)+1,my=((mosaic>>4)&15)+1;
+         x=floor_div(x,mx)*mx;y=floor_div(y,my)*my;
+     }
++#if PART!=2
+     if(mode==0 || (mode==1 && layer<2)) {
+         int size=(cnt>>14)&3,width=(size&1)!=0?512:256,height=(size&2)!=0?512:256;
+         int scroll=half_at(16+layer*4)&511;
+@@ -171,7 +198,7 @@ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
+         // Otherwise the first column of a tile can come from its neighbor.
+         if((row_flags&4)!=0 && (dx!=0 || dy!=0) && (background_sample.z&2)==0) {
+             int px=clamp(physical_x+dx,0,view_width-1);
+-            int py=clamp(row_id+dy,0,textureSize(metadata,0).y-1);
++            int py=clamp(row_id+dy,0,textureSize(metadata,0).y-2);
+             ivec4 shifted=policy_at(layer,px,py);
+             if(((background_sample.z|shifted.z)&8)!=0) {
+                 if((shifted.z&1)!=0)return false;
+@@ -196,6 +223,10 @@ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
+         if(!color256)index_value|=uint((entry>>12)&15)<<4u;
+         color=palette(int(index_value));return true;
+     }
++#endif
++#if PART==4
++    return false;
++#else
+     bool affine=(mode==1 && layer==2) || (mode==2 && layer>=2);
+     bool bitmap=mode>=3 && mode<=5 && layer==2;
+     if((!affine && !bitmap) || native_y<0 || native_y>=160)return false;
+@@ -210,6 +241,9 @@ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
          u=a.x+d.x*sub_y/scale+(physical_x-native_left)*pa+pa*sub_x/scale;
          v=a.y+d.y*sub_y/scale+(physical_x-native_left)*pc+pc*sub_x/scale;
      }
@@ -1904,8 +2529,66 @@ index 042fbc8..adf9e4a 100644
      int tx=floor256(u),ty=floor256(v);
      if(affine) {
          int size=128<<((cnt>>14)&3);
-@@ -334,7 +345,10 @@ void main() {
+@@ -240,6 +274,7 @@ bool background(int layer,int x,int y,int dispcnt,out uint color,out int key) {
+     if(mode==4){uint index_value=vram(offset);if(index_value==0u)return false;color=palette(int(index_value));}
+     else color=vhalf(offset);
+     return true;
++#endif
+ }
+ uint blend(uint a,uint b,int eva,int evb) {
+     eva=min(eva,16);evb=min(evb,16);
+@@ -279,6 +314,7 @@ void main() {
+     physical_x=int(gl_FragCoord.x)/(window_pass!=0?1:scale);
+     sub_x=int(gl_FragCoord.x)%scale;sub_y=int(gl_FragCoord.y)%scale;
+     int dispcnt=half_at(0),hx=physical_x-native_left;
++#if PART<2
+     if(window_pass!=0) {
+         bool stencil=false;
+         if((dispcnt&32768)!=0 && native_y>=0 && native_y<160)for(int index=0;index<128;++index) {
+@@ -293,6 +329,19 @@ void main() {
+         }
+         result=vec4(float(control)/255.0,stencil?1.0:0.0,0.0,1.0);return;
+     }
++#endif
++#if PART==1
++    result=vec4(0.0);
++#elif PART==2
++    ivec4 part=ivec4(0);
++    for(int layer=2;layer<4;++layer) {
++        uint color;int key;
++        if(!background(layer,hx,native_y,dispcnt,color,key))continue;
++        int value=int(color&32767u)|32768;
++        if(layer==2)part.xy=ivec2(value&255,value>>8);else part.zw=ivec2(value&255,value>>8);
++    }
++    result=vec4(part)/255.0;
++#else
+     if((row_flags&16)!=0){output_color(0u);return;}
+     if((dispcnt&128)!=0){output_color(32767u);return;}
+     bool horizontal_margin=hx<0 || hx>=240,margin=horizontal_margin || native_y<0 || native_y>=160;
+@@ -306,6 +355,7 @@ void main() {
+     int shift=config.w!=0 ? meta(134).x : 0;
+     int control=raw_window(w.x-shift,native_y,w.y-shift,dispcnt);
+     if((row_flags&1)==0 && (row_flags&2)!=0 && (row_flags&4)==0 && horizontal_margin)control=window_controls_uniform?uniform_control:0;
++#if PART!=3
+     int bldcnt=half_at(80),alpha=half_at(82),effect=(bldcnt>>6)&3;
+     Pixel top=Pixel(palette(0),1879048192,5,(control&32)!=0 && (bldcnt&32)!=0,(bldcnt&8192)!=0,true,false),second=empty_pixel();
+     ivec4 authored=policy(6,physical_x);
+@@ -330,11 +380,24 @@ void main() {
+         Pixel old=top;top=Pixel(blend(uint(authored.x),old.color,authored.y,16-authored.y),65536,2,
+             (control&32)!=0 && (bldcnt&4)!=0,(bldcnt&1024)!=0,true,false);second=old;
+     }
++#endif
+     // One OBJ-layer pixel in OAM order (blend::cover_object in gba_blend.h).
      Pixel object=empty_pixel();
++#if PART==4
++    ivec4 part=ivec4(0);  // the part is missing when no row has objects
++    if((dispcnt&4096)!=0 && meta(139).x!=0)part=ivec4(floor(texelFetch(object_part,ivec2(gl_FragCoord.xy),0)*255.0+0.5));
++    if((part.y&128)!=0)object=Pixel(uint(part.x|((part.y&127)<<8)),part.z|((part.w&3)<<8),4,
++        (control&32)!=0 && (bldcnt&16)!=0,(bldcnt&4096)!=0,true,(part.w&4)!=0);
++#else
++#if PART==3
++    int bldcnt=0;
++#endif
      ivec4 world=meta(133);
      bool world_clip=(row_flags&512)!=0 && margin && (hx-shift<world.z || hx-shift>=world.w);
 -    if((dispcnt&4096)!=0)for(int index=0;index<128;++index) {
@@ -1916,11 +2599,40 @@ index 042fbc8..adf9e4a 100644
          ivec4 placement=meta(index);bool bypass=(row_flags&1)==0 && (row_flags&4)!=0 && margin && (placement.w&4)!=0;
          if((control&16)==0 && !bypass)continue;
          if(world_clip && (placement.w&32768)==0)continue;
+@@ -346,6 +409,12 @@ void main() {
+         if(hit==2)object=Pixel(color,key,4,(control&32)!=0 && (bldcnt&16)!=0,(bldcnt&4096)!=0,true,mode==1);
+         else if(object.valid)object.key=(key/256)*256+(object.key&255);
+     }
++#endif
++#if PART==3
++    if(!object.valid)object=Pixel(0u,0,4,false,false,false,false);
++    result=vec4(ivec4(int(object.color&255u),int((object.color>>8u)&127u)|(object.valid?128:0),
++        object.key&255,((object.key>>8)&3)|(object.semi?4:0)))/255.0;
++#else
+     insert_pixel(top,second,object);
+     ivec4 authored_primitive=policy(5,physical_x);
+     if((authored_primitive.z&1)!=0 && ((authored_primitive.z&8)!=0 || (control&16)!=0))
+@@ -358,5 +427,7 @@ void main() {
+     else if(top.t1 && effect==2)color=brightness(color,half_at(84)&31,true);
+     else if(top.t1 && effect==3)color=brightness(color,half_at(84)&31,false);
+     output_color(color);
++#endif
++#endif
+ }
+ )GLSL";
 diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
-index 4739a12..debd9e1 100644
+index 4739a12..76cf7cf 100644
 --- a/src/runtime/runtime.cpp
 +++ b/src/runtime/runtime.cpp
-@@ -166,6 +166,21 @@ uint8_t solar_host_brightness() {
+@@ -22,6 +22,7 @@
+ // step_once() becomes a real `runtime_dispatch` driver.
+ 
+ #include "runtime.h"
++#include "lockstep.h"
+ #include "player_config.h"
+ #include "suspend_guard.h"
+ #include "multiplayer_launch.h"
+@@ -166,6 +167,23 @@ uint8_t solar_host_brightness() {
  }  // namespace
  
  namespace gbarecomp {
@@ -1938,11 +2650,13 @@ index 4739a12..debd9e1 100644
 +}  // namespace
 +
 +const HostDevices& host_devices() { return g_host_devices; }
++std::uint32_t (*g_lockstep_hash)(const std::uint8_t*, const std::uint8_t*) = nullptr;
++void set_lockstep_hash(std::uint32_t (*hash)(const std::uint8_t*, const std::uint8_t*)) { g_lockstep_hash = hash; }
 +void set_key_router(std::uint16_t (*router)(const HostDevices&, std::uint16_t)) { g_key_router = router; }
  namespace {
  
  // Standard carts expose at most 32 MiB. GBA Video movie cartridges use a
-@@ -221,6 +236,7 @@ struct Args {
+@@ -221,6 +239,7 @@ struct Args {
      // 2 exclusive (SDL_WINDOW_FULLSCREEN). --fullscreen (bare) = 1;
      // --fullscreen=<0|1|2> selects explicitly.
      int fullscreen = 0;
@@ -1950,7 +2664,7 @@ index 4739a12..debd9e1 100644
      int  volume = 100;            // --volume 0..100: pushed-sample gain
      int audio_rate = 65536;       // Preferred host rate; source PCM retains its true rate.
      bool linear_filter = false;   // --linear-filter 1: linear texture scaling
-@@ -258,6 +274,7 @@ struct Args {
+@@ -258,6 +277,7 @@ struct Args {
      // legacy `widescreen=N` inputs are converted immediately to 240 + 2*N so
      // there is never a second source of truth downstream.
      int view_width = 240;
@@ -1958,7 +2672,7 @@ index 4739a12..debd9e1 100644
      // Opt-in policy where the window drawable aspect selects view_width live.
      // Authorization remains game-owned through RunOptions::resize_driven_view.
      bool resize_view = false;
-@@ -277,6 +294,186 @@ struct Args {
+@@ -277,6 +297,193 @@ struct Args {
      bool start_paused = false;
  };
  
@@ -1971,6 +2685,7 @@ index 4739a12..debd9e1 100644
 +    int monitor = -1;            // SDL index; -1 = the one under the pointer
 +    int fps = -1;                // -1 = the title's default
 +    int crt = 0, scanlines = 0, lcd = 0, hdr = 0;
++    int own_widescreen = -1;     // what to keep on disk while a two-device match forces 16:9
 +    int volume = -1;             // 0..100; -1 = the launch setting
 +    int surround = 0;
 +    bool base_linear = false;    // the filter chosen outside this file
@@ -1999,12 +2714,18 @@ index 4739a12..debd9e1 100644
 +        if (path.empty()) return;
 +        std::ofstream out(path, std::ios::trunc);
 +        out << "fullscreen=" << fullscreen << "\nresolution=" << resolution
-+            << "\nwidescreen=" << widescreen << "\nmonitor=" << monitor << "\nfps=" << fps
++            << "\nwidescreen=" << (own_widescreen >= 0 ? own_widescreen : widescreen) << "\nmonitor=" << monitor << "\nfps=" << fps
 +            << "\ncrt=" << crt << "\nscanlines=" << scanlines << "\nlcd=" << lcd
 +            << "\nhdr=" << hdr << "\nvolume=" << volume << "\nsurround=" << surround << "\n";
 +    }
 +    // Smallest whole scale that covers the monitor's height.
 +    static int monitor_scale(const HostWindow& win) {
++#if defined(__ANDROID__)
++        // Phones draw four dots per pixel unless the player asks for more: it
++        // looks the same at that size and costs the GPU a third.
++        (void)win;
++        return 4;
++#endif
 +        const int h = win.display_height();
 +        return h > 0 ? std::clamp((h + 159) / 160, 1, 16) : 4;
 +    }
@@ -2145,7 +2866,7 @@ index 4739a12..debd9e1 100644
  #if defined(GBARECOMP_RUNTIME_UI)
  // Engine-owned extra item: which slot the menu's Save/Load act on. The
  // standard catalog's save_state/load_state are bare actions with no slot
-@@ -294,6 +491,7 @@ struct Args {
+@@ -294,6 +501,7 @@ struct Args {
  #define GBARECOMP_UI_KEY_SCANLINE_STRENGTH "graphics.scanline_strength"
  
  struct RuntimeUiContext {
@@ -2153,7 +2874,7 @@ index 4739a12..debd9e1 100644
      HostWindow* window = nullptr;
      gba::GbaAudio* audio = nullptr;
      RecompRuntimeUi* ui = nullptr;
-@@ -325,7 +523,7 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+@@ -325,7 +533,7 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
      else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE) == 0) *out = c->window->window_scale();
      else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_VIEW_MODE) == 0) *out = c->view_mode;
      else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_RESOLUTION_SCALE) == 0 && c->internal_resolution)
@@ -2162,7 +2883,7 @@ index 4739a12..debd9e1 100644
      else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER) == 0) *out = c->window->linear_filter();
      else if (std::strcmp(item->key, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE) == 0) *out = c->window->integer_scale();
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_SCANLINES) == 0) *out = c->window->scanlines();
-@@ -358,30 +556,58 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
+@@ -358,30 +566,58 @@ int runtime_ui_get(void* opaque, const RecompRuntimeUiItem* item, int* out) {
  int runtime_ui_set(void* opaque, const RecompRuntimeUiItem* item, int value) {
      auto* c = static_cast<RuntimeUiContext*>(opaque);
      if (!c || !c->window || !item) return 0;
@@ -2224,7 +2945,7 @@ index 4739a12..debd9e1 100644
      else if (std::strcmp(item->key, kTouchControlsUiKey) == 0)
          return touch_controls_ui_set(c->window, value);
      else if (std::strcmp(item->key, GBARECOMP_UI_KEY_AUDIO_ENHANCED) == 0 && c->audio) {
-@@ -1084,6 +1310,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+@@ -1084,6 +1320,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
          if (s == "--view-width") {
              const char* v = need_value("--view-width");
              if (!v) return false;
@@ -2232,7 +2953,7 @@ index 4739a12..debd9e1 100644
              if (!parse_int(v, &args->view_width) || args->view_width < 240) {
                  if (err) *err = "invalid --view-width value (expected >= 240)";
                  return false;
-@@ -1155,6 +1382,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+@@ -1155,6 +1392,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
              continue;
          }
          if (s == "--fullscreen") {
@@ -2240,7 +2961,7 @@ index 4739a12..debd9e1 100644
              args->fullscreen = 1;  // bare flag: borderless (back-compat)
              continue;
          }
-@@ -1167,6 +1395,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
+@@ -1167,6 +1405,7 @@ bool parse_cli(int argc, char** argv, Args* args, std::string* err) {
              if (v < 0) v = 0;
              if (v > 2) v = 2;
              args->fullscreen = v;
@@ -2248,7 +2969,7 @@ index 4739a12..debd9e1 100644
              continue;
          }
          if (s == "--audio-rate") {
-@@ -1491,6 +1720,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1491,6 +1730,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      gba::g_rom_read32_override = nullptr;
      gba::g_ws_tilemap_provider = nullptr;
      gba::g_ws_obj_x_provider = nullptr;
@@ -2256,7 +2977,7 @@ index 4739a12..debd9e1 100644
      gba::g_ws_obj_attr_x_provider = nullptr;
      gba::g_ws_obj_native_clip = 0;
      gba::g_ws_obj_world_bounds_provider = nullptr;
-@@ -1858,6 +2088,19 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -1858,6 +2098,21 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
  #if defined(GBARECOMP_DEFERRED_HD_EXPERIMENT) && !defined(GBARECOMP_GPU_HD_EXPERIMENT)
      ppu.set_deferred_hd_rendering(true);
  #endif
@@ -2269,6 +2990,8 @@ index 4739a12..debd9e1 100644
 +        const char* file = std::getenv("GBARECOMP_SCREEN_FILE");
 +        screen_prefs.path = file && *file ? std::filesystem::path(file) : player_dir / "screen.ini";
 +        screen_prefs.load();
++        // The camera of both players has to see the same.
++        if (std::getenv("LOCKSTEP")) { screen_prefs.own_widescreen = screen_prefs.widescreen; screen_prefs.widescreen = 1; }
 +        if (!args.view_width_set && opts.max_view_width > 240 && opts.launcher_expose_widescreen)
 +            args.view_width = screen_prefs.widescreen
 +                ? std::min<int>(opts.max_view_width, (160 * 16 + 4) / 9) : 240;
@@ -2276,7 +2999,23 @@ index 4739a12..debd9e1 100644
      if (args.internal_resolution > 1 && !opts.high_resolution_affine_provider) {
          std::fprintf(stderr, "This game has not enabled higher internal resolution.\n");
          return 1;
-@@ -2769,6 +3012,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2661,6 +2916,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+     };
+     auto do_savestate_load = [&](const std::string& path,
+                                  std::string& e) -> bool {
++        if (std::getenv("LOCKSTEP")) { e = "not available with two devices"; return false; }   // the other side would stay behind
+         if (!debug::load_state(path.c_str(), make_snapshot_ctx(), &e)) {
+             return false;
+         }
+@@ -2691,6 +2947,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+     };
+     auto do_savestate_load_bytes = [&](const std::vector<uint8_t>& bytes,
+                                        std::string& e) -> bool {
++        if (std::getenv("LOCKSTEP")) { e = "not available with two devices"; return false; }   // the other side would stay behind
+         if (!debug::load_state_bytes(bytes.data(), bytes.size(),
+                                      make_snapshot_ctx(), &e)) {
+             return false;
+@@ -2769,6 +3026,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
  
      // Install presentation policy before either execution path starts. TCP
      // stepping must exercise the same frame callback as normal/windowed play.
@@ -2284,7 +3023,7 @@ index 4739a12..debd9e1 100644
      auto publish_extended_view_frame = [&]() {
          if (!opts.extended_view_frame) return;
          ExtendedViewFrameInfo info{};
-@@ -2782,6 +3026,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -2782,6 +3040,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          info.extra_bottom = ppu.view_extra_bottom();
          info.io = bus.io().raw();
          info.io_size = gba::GbaIo::kIoSize;
@@ -2296,7 +3035,7 @@ index 4739a12..debd9e1 100644
          opts.extended_view_frame(&info);
      };
      // Validation-only constant writes (GameShark-style), applied at every
-@@ -3684,6 +3933,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3684,6 +3947,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
  #if defined(GBARECOMP_GPU_HD_EXPERIMENT)
          win.prefer_gpu_hd(true);
  #endif
@@ -2305,7 +3044,7 @@ index 4739a12..debd9e1 100644
          if (!win.open(args.scale, ppu.render_width(), ppu.render_height(),
                        runtime_title,
                        args.screen.empty() ? nullptr : args.screen.c_str(),
-@@ -3808,11 +4059,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3808,11 +4073,25 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                           "(guest-thread commands, pause/resume, captures and savestates)\n",
                           observe_port);
          }
@@ -2331,7 +3070,7 @@ index 4739a12..debd9e1 100644
          runtime_ui_context.audio = &bus.audio();
          runtime_ui_context.gyro_sensitivity = &args.gyro_sensitivity;
          runtime_ui_context.assist_tools_exposed = opts.expose_assist_tools;
-@@ -3879,6 +4144,36 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -3879,6 +4158,36 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  RECOMP_RUNTIME_UI_CHOICE, 1, gba::GbaHighResolutionFrame::kMaxScale, 1,
                  resolution_choices, sizeof(resolution_choices) / sizeof(*resolution_choices), resolution_values
              };
@@ -2368,7 +3107,7 @@ index 4739a12..debd9e1 100644
              runtime_ui_extras.push_back(resolution_item);
          }
          runtime_ui_config.features |=
-@@ -4170,6 +4465,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4170,6 +4479,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      struct InputTraceEvent {
          uint64_t frame = 0;
          uint16_t keyinput = 0x03FFu;
@@ -2376,7 +3115,7 @@ index 4739a12..debd9e1 100644
      };
      const char* input_record_env = std::getenv("GBARECOMP_INPUT_RECORD");
      const char* input_replay_env = std::getenv("GBARECOMP_INPUT_REPLAY");
-@@ -4216,7 +4512,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4216,7 +4526,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
      std::size_t input_replay_index = 0;
      if (capture_script_requested) {
          for (const auto& e : capture_script)
@@ -2385,7 +3124,7 @@ index 4739a12..debd9e1 100644
      } else if (input_replay_requested) {
          std::ifstream replay(input_replay_env);
          if (!replay) {
-@@ -4233,8 +4529,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4233,8 +4543,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
              if (line.empty() || line[0] == '#') continue;
              unsigned long long frame = 0;
              unsigned keyinput = 0;
@@ -2397,7 +3136,7 @@ index 4739a12..debd9e1 100644
                  (have_previous && frame < previous_frame)) {
                  std::fprintf(stderr,
                               "[gbarecomp:runtime] invalid input trace line: %s\n",
-@@ -4243,7 +4540,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4243,7 +4554,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  return 1;
              }
              input_replay_events.push_back(
@@ -2407,7 +3146,7 @@ index 4739a12..debd9e1 100644
              previous_frame = static_cast<uint64_t>(frame);
              have_previous = true;
          }
-@@ -4268,9 +4566,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4268,9 +4580,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                 input_replay_events[input_replay_index + 1].frame <= frame) {
              ++input_replay_index;
          }
@@ -2424,24 +3163,101 @@ index 4739a12..debd9e1 100644
      };
  
      // Optional monotonic-pump Assist action script for automated validation.
-@@ -4398,6 +4700,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4397,7 +4713,83 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+         if (!review.start()) return 1;
      }
  #endif
++    // Two phones, one game (see lockstep.h). LOCKSTEP is "host|guest, address,
++    // port, session, text while waiting", separated by "|".
++    Lockstep link;
++    bool link_failed = false;
++    int link_self = -1;
++    std::uint16_t link_input[2] = {0x3FF, 0x3FF};
++    std::uint64_t link_frame = UINT64_MAX;
++    std::string link_text;
++    const auto link_over = [&](const char* why) {
++        std::ofstream("lockstep_end.txt", std::ios::trunc) << why;
++        std::fprintf(stderr, "lockstep: over (%s)\n", why);
++        link_failed = host_quit = true;
++    };
++    if (const char* text = std::getenv("LOCKSTEP"); text && args.window) {
++        std::vector<std::string> f(1);
++        for (; *text; ++text) if (*text == '|' && f.size() < 5) f.emplace_back(); else f.back() += *text;
++        f.resize(5);
++        link_text = f[4];
++        link_self = f[0] == "host" ? 0 : 1;
++        if (!link.start(f[0] == "host", f[1], std::atoi(f[2].c_str()), std::uint32_t(std::strtoul(f[3].c_str(), nullptr, 10)))) link_over("connection");
++    }
++    // Unattended tests: "frame keys" lines (active-low hex) played by this side.
++    std::vector<std::pair<std::uint64_t, std::uint16_t>> link_script;
++    if (const char* file = std::getenv("LOCKSTEP_SCRIPT"); file && link.active()) {
++        std::ifstream in(file);
++        for (std::string a, b; in >> a >> b;) link_script.emplace_back(std::strtoull(a.c_str(), nullptr, 10), std::uint16_t(std::strtoul(b.c_str(), nullptr, 16)));
++    }
++    // Replaces the devices of this phone with what both players press in this frame.
++    const auto link_step = [&](HostWindow::Events& ev) {
++        ev.fast_forward = ev.rewind = false;
++        ev.load_slot = ev.save_slot = 0;
++        const std::uint64_t frame = ppu.frame_count();
++        if (frame != link_frame && !link_failed) {   // also when a menu has just paused this side
++            if (frame % 30 == 0) {
++                std::uint32_t h = 2166136261u, w;
++                if (g_lockstep_hash) h = g_lockstep_hash(bus.iwram_ptr(), bus.ewram_ptr());
++                else for (const auto& [p, n] : {std::pair{bus.iwram_ptr(), 0x8000}, std::pair{bus.ewram_ptr(), 0x40000}})
++                    for (int i = 0; i < n; i += 4) { std::memcpy(&w, p + i, 4); h = (h ^ w) * 16777619u; h ^= h >> 15; }
++                if (!std::getenv("LOCKSTEP_DUMP")) link.state(std::uint32_t(frame), h);
++                if (!link_script.empty()) std::fprintf(stderr, "lockstep: %llu %08x delay %u\n", (unsigned long long)frame, h, link.delay());
++                // Whole memories, to see what differs between both sides.
++            }
++            {
++                if (const char* dir = std::getenv("LOCKSTEP_DUMP"); dir && (frame % 300 == 0 || (std::getenv("LOCKSTEP_DUMP_FROM") && frame >= std::strtoull(std::getenv("LOCKSTEP_DUMP_FROM"), nullptr, 10)))) {
++                    std::ofstream out(std::string(dir) + "/" + std::to_string(frame) + ".bin", std::ios::binary);
++                    out.write(reinterpret_cast<const char*>(bus.iwram_ptr()), 0x8000);
++                    out.write(reinterpret_cast<const char*>(bus.ewram_ptr()), 0x40000);
++                }
++            }
++            for (const auto& [at, keys] : link_script) if (at <= frame) { ev.keyinput = keys & 0x3FF; ev.host_actions = keys >> 10 & 3; }
++            link.local(std::uint32_t(frame), std::uint16_t((ev.keyinput & 0x3FF) | (ev.host_actions & 3) << 10));
++            const auto begin = std::chrono::steady_clock::now();
++            auto shown = begin;
++            bool toast = false;
++            for (;;) {
++                const auto r = link.wait(std::uint32_t(frame), 50, link_input);
++                if (r == Lockstep::Result::Ready) break;
++                if (r != Lockstep::Result::Waiting) { link_over(r == Lockstep::Result::Left ? "left" : "split"); break; }
++                // Still a live window: it can be closed or sent to the background.
++                const auto more = win.pump();
++                if (more.quit || more.terminating || g_quit_requested) { ev.quit = true; break; }
++                if (more.enter_background && !win.wait_for_foreground()) { ev.quit = true; break; }
++                const auto now = std::chrono::steady_clock::now();
++                if (now - begin > std::chrono::seconds(1) && (!toast || now - shown > std::chrono::seconds(4))) { toast = true; shown = now; win.toast(link_text.c_str()); }
++            }
++            const bool waited = std::chrono::steady_clock::now() - begin > std::chrono::milliseconds(3);
++            if (!waited && link.ahead()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            if (pacer && waited) pacer->reset();
++            link_frame = frame;
++        }
++        ev.device_count = ev.device_connected = 2;
++        for (int i = 0; i < 2; ++i) ev.device_keys[i] = link_input[i] & 0x3FF;
++        ev.keyinput = ev.device_keys[0] & ev.device_keys[1];
++        ev.host_actions = (link_input[0] | link_input[1]) >> 10 & 3;
++    };
      auto pump_host_input = [&]() {
 +        if (g_quit_requested) host_quit = true;
          if (!args.window) return;
  #ifdef GBARECOMP_DESKTOP_REVIEW
          review.poll();
-@@ -4405,6 +4708,8 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4405,6 +4797,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          capture_rewind_point();
          if (observer_exited.load()) host_quit = true;
          auto ev = win.pump();
++        if (link.active()) link_step(ev);
 +        g_video.apply();
 +        host_actions = ev.host_actions;
          if (observer) {
              observer_mailbox.poll([&](const std::string& command,
                                       recomp::diagnostics::MailboxReply& reply) {
-@@ -4450,7 +4755,13 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4450,7 +4845,17 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
          // Recorded inputs own the guest during diagnostic playback.
          const bool sim_inputs_locked = input_replay_requested || diag.playing() ||
                                         (pump_mid_frame && diag.recording());
@@ -2451,12 +3267,25 @@ index 4739a12..debd9e1 100644
 +            devices.count = ev.device_count;
 +            devices.connected = ev.device_connected;
 +            std::copy(std::begin(ev.device_keys), std::end(ev.device_keys), devices.keys);
++            if (link.active()) {
++                devices.self = link_self;
++                for (int i = 0; i < 2; ++i) devices.camera[i] = link_input[i] >> 10 & 3;
++            }
 +            bus.io().set_keyinput(route_keys(devices, ev.keyinput));
 +        }
          if (bus.gyro().active() && !sim_inputs_locked) {
              // Mouse-drag is angular velocity, not absolute angle: moving while
              // held produces rotation and holding still returns to center.
-@@ -4563,20 +4874,38 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -4492,7 +4897,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+             // its state would overwrite the previous session's suspend state
+             // (and the marker the next launch resumes from).
+             const bool ran = ppu.frame_count() > 0;
+-            const bool suspended = ran && do_savestate_save(state_path, e);
++            const bool suspended = ran && !link.active() && do_savestate_save(state_path, e);
+             if (!ran) e = "no frame run, previous state kept";
+             if (suspended) {
+                 write_suspend_marker(suspend_marker_path(), args.save_path, ppu.frame_count());
+@@ -4563,20 +4968,38 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
  #endif
          fast_forward_active = assist_tools_enabled() &&
                                (ev.fast_forward || fast_forward_latched);
@@ -2497,7 +3326,7 @@ index 4739a12..debd9e1 100644
          if (ev.toggle_pause) {
              host_paused = !host_paused;
              // Realign the pacer on unpause so it doesn't burn the
-@@ -5120,6 +5449,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -5120,6 +5543,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  // the whole session, so the outer loop's auto-flush never runs.
                  maybe_flush_battery(frame);
                  if (phase_active) fp_t3 = FramePhaseRing::now_ns();
@@ -2509,7 +3338,7 @@ index 4739a12..debd9e1 100644
                  pump_mid_frame = repeated_boundary;
                  pump_host_input();
                  pump_mid_frame = false;
-@@ -5139,17 +5473,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -5139,17 +5567,12 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  if (diag.playing() && (diag.finished() || diag.failed()))
                      host_quit = true;
                  if (phase_active) fp_t4 = FramePhaseRing::now_ns();
@@ -2527,7 +3356,16 @@ index 4739a12..debd9e1 100644
                  }
                  if (phase_active) {
                      frame_phase.record(frame, fp_tp, fp_t0, fp_t1, fp_t2, fp_t3,
-@@ -5578,6 +5907,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -5190,7 +5613,7 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+             runtime_shutdown();
+             return 1;
+         }
+-    } else if (opts.resume_suspend_state_on_launch) {
++    } else if (opts.resume_suspend_state_on_launch && !link.active()) {
+         // The previous session was suspended by the OS and never came back
+         // (killed in the background, or swiped away): resume it.
+         std::error_code ec;
+@@ -5578,6 +6001,11 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                  if (phase_active) fp_t2 = FramePhaseRing::now_ns();
                  drain_host_audio();
                  if (phase_active) fp_t3 = FramePhaseRing::now_ns();
@@ -2539,7 +3377,7 @@ index 4739a12..debd9e1 100644
                  pump_mid_frame = repeated_boundary;
                  pump_host_input();
                  pump_mid_frame = false;
-@@ -5592,7 +5926,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -5592,7 +6020,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                      host_quit = true;
                  if (phase_active) fp_t4 = FramePhaseRing::now_ns();
                  dispatches_since_pump = 0;
@@ -2547,7 +3385,7 @@ index 4739a12..debd9e1 100644
                  last_presented_frame = frame;
                  if (present_frame) {
                      ++frames_presented;
-@@ -5603,7 +5936,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+@@ -5603,7 +6030,6 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
                      // Normal play presents/paces every frame. Fast-forward
                      // runs N guest frames per one paced host presentation,
                      // making its selected multiplier independent of monitor Hz.
@@ -2556,10 +3394,10 @@ index 4739a12..debd9e1 100644
                  if (phase_active) {
                      frame_phase.record(frame, fp_tp, fp_t0, fp_t1, fp_t2, fp_t3,
 diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
-index f07bea0..e63d22e 100644
+index f07bea0..e089fa8 100644
 --- a/src/runtime/runtime.h
 +++ b/src/runtime/runtime.h
-@@ -39,6 +39,56 @@ class HostOverlay;       // host_overlay.h
+@@ -39,6 +39,62 @@ class HostOverlay;       // host_overlay.h
  // per emulated frame. The shared runtime owns the wider surface; the game owns
  // the decision about whether the current scene has authentic margin content.
  // Keeping this view deliberately small avoids exposing mutable bus internals.
@@ -2575,8 +3413,14 @@ index f07bea0..e63d22e 100644
 +    int count = 1;       // slots in use; an unplugged pad keeps its slot
 +    int connected = 1;   // the keyboard and the pads that are plugged in
 +    std::uint16_t keys[kMax] = {0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x3FF};
++    // Two phones, one game (lockstep.h): which slot is this phone, -1 otherwise, and
++    // the camera actions held on each side (bit 0 left, 1 right).
++    int self = -1;
++    std::uint8_t camera[kMax] = {};
 +};
 +const HostDevices& host_devices();
++// Fingerprint of what two linked devices must share; without one, all the work memory.
++void set_lockstep_hash(std::uint32_t (*hash)(const std::uint8_t* iwram, const std::uint8_t* ewram));
 +void set_key_router(std::uint16_t (*router)(const HostDevices& devices, std::uint16_t merged));
 +
 +// controls.ini for titles that draw their own controls screen. Actions are the
@@ -2616,7 +3460,7 @@ index f07bea0..e63d22e 100644
  struct ExtendedViewFrameInfo {
      std::uint64_t frame_count = 0;
      std::uint32_t view_width = 240;
-@@ -49,6 +99,15 @@ struct ExtendedViewFrameInfo {
+@@ -49,6 +105,15 @@ struct ExtendedViewFrameInfo {
      std::uint32_t extra_bottom = 0;
      const std::uint8_t* io = nullptr;
      std::size_t io_size = 0;
@@ -2632,7 +3476,7 @@ index f07bea0..e63d22e 100644
      // Changes on restoration, not on multiplayer instance switches.
      std::uint64_t state_epoch = 0;
  };
-@@ -106,6 +165,14 @@ struct RunOptions {
+@@ -106,6 +171,14 @@ struct RunOptions {
      // Read-only title authorization for finer affine presentation. Null keeps
      // internal resolution at 1x and rejects unsupported enhancement requests.
      bool (*high_resolution_affine_provider)(int bg, int screen_y) = nullptr;
