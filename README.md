@@ -19,8 +19,8 @@ Only the USA ROM works (SHA-1 `8cf4fbbe73f6b1907ab9997caab4c4e7d9708937`). You n
 If you already have 1.0.0, install the new version to the same folder: your saves and settings are kept.
 
 ### Install on Android (beta)
-1. Download `SonicBattleRecompiled-1.0.0-beta4-android.apk` from *Releases* and open it on the phone.
-2. Add the same ROM. The app builds the game on the phone, only once (a minute and a half on a Galaxy S26 Ultra).
+1. Download `SonicBattleRecompiled-1.0.0-beta5-android.apk` from *Releases* and open it on the phone.
+2. Add the same ROM. The app builds the game on the phone, only once per version (about a minute on a Galaxy S26 Ultra).
 
 You need Android 11 or newer, a 64-bit ARM processor and 1.2 GB free while installing. It has only been tested on a Galaxy S26
 Ultra. Uninstalling the app deletes your save: export it first from the app's start screen.
@@ -62,8 +62,8 @@ Solo funciona la ROM de Estados Unidos (SHA-1 `8cf4fbbe73f6b1907ab9997caab4c4e7d
 Si ya tienes la 1.0.0, instala la nueva en la misma carpeta: tus partidas y ajustes se conservan.
 
 ### Instalar en Android (beta)
-1. Descarga `SonicBattleRecompiled-1.0.0-beta4-android.apk` de *Releases* y ábrelo en el teléfono.
-2. Agrega la misma ROM. La app arma el juego en el teléfono, una sola vez (un minuto y medio en un Galaxy S26 Ultra).
+1. Descarga `SonicBattleRecompiled-1.0.0-beta5-android.apk` de *Releases* y ábrelo en el teléfono.
+2. Agrega la misma ROM. La app arma el juego en el teléfono, una sola vez por versión (cerca de un minuto en un Galaxy S26 Ultra).
 
 Hace falta Android 11 o más nuevo, procesador ARM de 64 bits y 1,2 GB libres al instalar. Solo se ha probado en un Galaxy
 S26 Ultra. Desinstalar la app borra la partida: expórtala antes desde la pantalla de inicio.

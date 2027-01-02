@@ -52,7 +52,7 @@ Windows, o de Android (beta), con [gbarecomp](https://github.com/RetroPortingToo
   - **Cada uno con su pantalla:** girar la cámara solo cambia la tuya. Siempre en 16:9 y sin avance rápido.
   - **Partida e idioma:** se juega con una copia de la partida y con el idioma del teléfono. Lo que guardes en red no cambia tu
     partida. Super Sonic solo sale si los dos lo tienen activado.
-  - **Versiones:** el PC 1.1.0 juega con la beta 4 de Android. Si dice `OTRA VERSION`, actualiza los dos.
+  - **Versiones:** el PC 1.1.0 juega con las betas 4 y 5 de Android (con la 5 todavía no se ha probado). Si dice `OTRA VERSION`, actualiza los dos.
   - **Al salir uno:** el otro recibe un aviso y vuelve al juego normal. No funciona por Internet. Si hay varios buscando en la
     misma red, se junta con el primero que aparece.
 - **Dos teléfonos:** los dos eligen `2 JUGADORES`. Sin router, uno puede compartir su zona Wi-Fi y el otro conectarse a ella.

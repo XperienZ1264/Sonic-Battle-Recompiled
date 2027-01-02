@@ -94,7 +94,22 @@ Todo en `src/dos_jugadores.cpp`; el modo de la rueda y los rótulos están en `r
 
 Usa el mismo código y el mismo motor. La app traduce la ROM y la compila en el teléfono con Clang 19, igual que el instalador de
 Windows. El programa gráfico del motor se divide en partes (`PART` en `native_gpu_shader.h`), porque entero no cabía en los
-registros de la GPU del teléfono e iba a 5 FPS. Windows usa las mismas partes y la imagen es la misma.
+registros de la GPU del teléfono e iba a 5 FPS. Windows 1.1.0 usa las partes de la beta 4 y la imagen es la misma.
+
+### Beta 5: dibujos rotos en GPU Mali (issue 1)
+- **Fallo:** en un Infinix Hot 60 Pro+ (Helio G200, Mali-G57) los fondos salían bien, pero los personajes, las letras y los
+  marcadores faltaban o eran cuadritos sueltos. Las posiciones eran correctas; fallaba el cálculo de cada dibujo en la GPU
+  (`object_pixel`). La instrucción exacta no se ha encontrado, porque no tenemos un Mali para probar.
+- **Corrección:** en Android, `native_object_cpu.h` calcula en el procesador los dibujos y la ventana de dibujos, con las mismas
+  cuentas que las partes 1 y 3 de `native_gpu_shader.h`. Si se cambia uno, hay que cambiar el otro.
+- **Fondos:** la parte 5 los calcula a la resolución original y la 6 solo mezcla a la resolución final; antes se repetía el
+  cálculo en cada punto ampliado (16 veces a 4x). Si el controlador rechaza una de esas partes, se usa la 4, como antes.
+- **Adreno** no compila una elección entre dos estructuras (`a ? b : c`): se usa `if`.
+- **Comprobado en PC:** fondos nuevos contra los anteriores, 2.900 cuadros sin un punto distinto. Dibujos del procesador contra los
+  de la GPU, más de 14.000 cuadros con diferencias sueltas de redondeo (220 puntos de unos 2.360 millones).
+- **Medido en un Galaxy S26 Ultra, en pelea:** GPU del 75-81 % al 13-34 %; procesador del 46 % al 57 % de un núcleo; 60 FPS en los
+  dos casos. Son peleas distintas, así que es aproximado.
+- **Sin probar:** un teléfono Mali, uno modesto, el gasto de batería, Super Sonic y el juego en red con esta beta.
 
 ## Super Sonic
 - Entrenamiento: `entrenamiento()` añade la parada en las filas "Tú" (jugador 0) y "Rival" (jugador 3), y
